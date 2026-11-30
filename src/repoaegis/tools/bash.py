@@ -6,6 +6,8 @@
 - 不设命令黑白名单，安全靠沙箱和发布前的产出检查。
 - 命令只看到白名单里的环境变量，不继承主程序的全部环境（2026-10-27 定，见 repoaegis.sandbox.env）。
 - 超时默认 120 秒，agent 可以传 timeout 调大，最多 600 秒（照 Claude Code 的 Bash 工具）。
+  还不能超过这次运行剩下的时间（2026-11-03 定）：快到 60 分钟时启动的长命令，否则会跑过 AWF 的 65 分钟，
+  整个程序被杀、轨迹没有结尾。剩下不到 1 秒就不再执行，直接告诉模型没时间了。
 - 命令结束或超时后，把它启动的进程（同一进程组）一起杀掉，不让后台进程留到下一条命令。
 - 输出超过 1 万字符时只给开头 5000、结尾 5000（照 mini-swe-agent），
   全文留在文件里，把路径告诉模型，要细看再用 grep、sed 去读（照 OpenHands）。
@@ -18,6 +20,7 @@ import itertools
 import os
 import signal
 import subprocess
+from collections.abc import Callable
 
 from repoaegis.sandbox.env import command_env
 from repoaegis.tools import Tool, ToolResult
@@ -52,12 +55,16 @@ class Bash:
 
     env 是命令能看到的全部环境变量；为 None 时按白名单生成（见 repoaegis.sandbox.env），
     不会继承本进程的全部环境。
+
+    time_left 返回这次运行还剩多少秒，每条命令的超时不超过它；为 None 时不限（单元测试用）。
     """
 
-    def __init__(self, workdir: str, output_dir: str, env: dict[str, str] | None = None):
+    def __init__(self, workdir: str, output_dir: str, env: dict[str, str] | None = None,
+                 time_left: Callable[[], float] | None = None):
         self._workdir = workdir
         self._output_dir = output_dir
         self._env = command_env() if env is None else env
+        self._time_left = time_left
         self._counter = itertools.count(1)
 
     def tool(self) -> Tool:
@@ -75,6 +82,14 @@ class Bash:
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_TIMEOUT:
             return ToolResult(f"Error: `timeout` must be an integer from 1 to {MAX_TIMEOUT}, got {timeout!r}.",
                               error=True)
+        cut_to_time_left = False
+        if self._time_left is not None:
+            left = self._time_left()
+            if left < 1:
+                return ToolResult("Error: the time limit for this run has been reached; no time is left to run commands.",
+                                  error=True)
+            if left < timeout:
+                timeout, cut_to_time_left = int(left), True
 
         os.makedirs(self._output_dir, exist_ok=True)
         path = os.path.join(self._output_dir, f"bash-{next(self._counter)}.txt")
@@ -94,7 +109,10 @@ class Bash:
         output, truncated = _read_output(path)
         if not truncated:
             os.remove(path)
-        if timed_out:
+        if timed_out and cut_to_time_left:
+            head = (f"Command was killed after {timeout} seconds because the time limit for this run was reached."
+                    " Output before it was killed:")
+        elif timed_out:
             head = f"Command timed out after {timeout} seconds and was killed. Output before it was killed:"
         else:
             head = f"Exit code: {process.returncode}"

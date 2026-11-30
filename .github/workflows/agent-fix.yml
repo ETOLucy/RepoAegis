@@ -38,9 +38,9 @@ jobs:
       queue: max
     permissions:
       issues: read     # 读 issue 和它的事件；查协作者权限只需要 metadata，令牌总是带着
-      actions: write   # 列出运行和产物、停掉运行、删掉过时的暂停存档
+      actions: write   # 列出运行和产物、停掉运行、删掉过时的暂停 checkpoint
     runs-on: ubuntu-latest
-    # 停掉别的运行后要等它完全结束（它还要上传暂停存档、跑收尾），程序里最多等 7 分钟
+    # 停掉别的运行后要等它完全结束（它还要上传暂停 checkpoint、跑收尾），程序里最多等 7 分钟
     timeout-minutes: 10
     outputs:
       action: ${{ steps.precheck.outputs.action }}
@@ -49,7 +49,7 @@ jobs:
       content_hash: ${{ steps.precheck.outputs.content_hash }}
       artifact_name: ${{ steps.precheck.outputs.artifact_name }}
       labeled_at: ${{ steps.precheck.outputs.labeled_at }}             # 运行的身份：issue 编号 + 这个时间
-      resume_run_id: ${{ steps.precheck.outputs.resume_run_id }}       # 有值时从这次运行的暂停存档接着做
+      resume_run_id: ${{ steps.precheck.outputs.resume_run_id }}       # 有值时从这次运行的暂停 checkpoint 接着做
       resume_artifact_id: ${{ steps.precheck.outputs.resume_artifact_id }}
       kind: ${{ steps.precheck.outputs.kind }}                         # action 为 stop 时内容检查给的类别
     steps:
@@ -65,7 +65,7 @@ jobs:
           python-version: "3.14"
       # 开工前检查：这条事件是谁做的 + issue 现在的状态，决定停掉谁、要不要开工。只用标准库。
       # 打标签的人有权限时，接着做内容检查（打标签那一刻的版本是谁改的、有没有图片附件），
-      # 再拿整理好的内容和正在跑的运行、暂停存档比。标题和正文都从接口按打标签的时间倒推，不用事件里带的。
+      # 再拿整理好的内容和正在跑的运行、暂停 checkpoint 比。标题和正文都从接口按打标签的时间倒推，不用事件里带的。
       - id: precheck
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -123,6 +123,12 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
+      # RepoAegis 自己要用的第三方包（现在只有编辑器检查 Python 文件用的 flake8），照 pyproject.toml 的清单
+      # 装进上面这个 Python。必须在启动 AWF 之前装：容器里不能上网。装在 /opt 下，容器里只读，agent 改不了（2026-11-03 定）
+      - name: install RepoAegis dependencies
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: '"$PYTHON" -m pip install --disable-pip-version-check --no-input ./repoaegis'
       # 检查作业存下的快照和整理好的内容（标题、正文在 content.json 里）。
       # agent 的输入输出都放在工作区的 agent-io 下：AWF 容器里看不到运行机的 $RUNNER_TEMP
       # （2026-10-31 实测，见 docs/调研/AWF沙箱实测.md 第七节）
@@ -168,10 +174,12 @@ jobs:
       # - 出网只放行运行机上读 issue 服务的那一个端口（AWF 文档 docs/usage.md "Host Access"，2026-11-02 实测）；
       #   容器里要经 AWF 的代理访问它。其余网络白名单和装依赖一起定，模型地址等接模型时再加。
       # - 不用 --env-all，运行机上的变量一个都不带进去，程序要的用 -e 明着传。
+      #   仓库名、运行号、RepoAegis 版本只用来写轨迹开头（2026-11-03 定）。
       - name: agent
         env:
           IMAGE_TAG: ${{ steps.awf.outputs.image-tag || steps.awf-retry.outputs.image-tag }}
           PYTHON: ${{ steps.python.outputs.python-path }}
+          REPOAEGIS_VERSION: ${{ job.workflow_sha }}
         run: >-
           sudo -E "$(command -v awf)"
           --image-tag "$IMAGE_TAG"
@@ -185,13 +193,17 @@ jobs:
           -e "CONTENT_PATH=$GITHUB_WORKSPACE/agent-io/input/content.json"
           -e "OUTPUT_DIR=$GITHUB_WORKSPACE/agent-io/output"
           -e "ISSUE_SERVICE_URL=http://host.docker.internal:$ISSUE_SERVICE_PORT"
+          -e "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          -e "GITHUB_SERVER_URL=$GITHUB_SERVER_URL"
+          -e "GITHUB_RUN_ID=$GITHUB_RUN_ID"
+          -e "REPOAEGIS_VERSION=$REPOAEGIS_VERSION"
           -- "$PYTHON" -m repoaegis.agent
       # 读 issue 服务的日志（每次读了哪篇、给没给看、为什么）随 agent 的产出一起留下
       - if: success() || failure()
         run: |
           mkdir -p "$GITHUB_WORKSPACE/agent-io/output"
           cp "$RUNNER_TEMP/issue-service.log" "$GITHUB_WORKSPACE/agent-io/output/" || true
-      # 补丁、汇报、对话记录交给后面的作业；做完或出错都留 30 天，被叫停时的暂停存档另行处理
+      # 补丁、汇报、对话记录交给后面的作业；做完或出错都留 30 天，被叫停时的暂停 checkpoint 另行处理
       - if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -225,7 +237,7 @@ jobs:
         with:
           name: agent-output
           path: ${{ runner.temp }}/agent-output
-      # Langfuse 密钥只给这一步。这一步不在 AWF 容器里，agent 碰不到（2026-10-30 定，见 docs/暂停存档与监控.md）。
+      # Langfuse 密钥只给这一步。这一步不在 AWF 容器里，agent 碰不到（2026-10-30 定，见 docs/checkpoint与监控.md）。
       # 没配密钥就跳过；上传失败只打警告，不让收尾作业失败。
       - name: langfuse
         if: steps.output.outcome == 'success'

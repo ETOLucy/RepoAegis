@@ -87,6 +87,28 @@ class BashTest(unittest.TestCase):
         with open(os.path.join(self.workdir, "child.pid")) as pid_file:
             self.assertTrue(_dies_soon(int(pid_file.read())))
 
+    def test_timeout_is_cut_to_the_time_left(self):
+        bash = Bash(self.workdir, self.output_dir, env={"PATH": os.environ["PATH"]}, time_left=lambda: 1.5)
+        started = time.monotonic()
+        result = bash.run({"command": "echo started; sleep 100", "timeout": 600})
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(result.text, "Command was killed after 1 seconds because the time limit for this run was "
+                                      "reached. Output before it was killed:\nstarted\n")
+        self.assertTrue(result.error)
+        self.assertTrue(result.details["timed_out"])
+
+    def test_shorter_timeout_is_kept_when_time_is_left(self):
+        bash = Bash(self.workdir, self.output_dir, env={"PATH": os.environ["PATH"]}, time_left=lambda: 3000)
+        result = bash.run({"command": "sleep 100", "timeout": 1})
+        self.assertTrue(result.text.startswith("Command timed out after 1 seconds"))
+
+    def test_no_time_left_runs_nothing(self):
+        bash = Bash(self.workdir, self.output_dir, env={"PATH": os.environ["PATH"]}, time_left=lambda: 0.4)
+        result = bash.run({"command": "touch ran"})
+        self.assertTrue(result.error)
+        self.assertIn("no time is left", result.text)
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "ran")))
+
     def test_background_process_killed_when_command_ends(self):
         started = time.monotonic()
         result = self.run_command("sleep 100 & echo $!")
