@@ -5,13 +5,12 @@ agent 跑在 AWF 容器里，没有令牌，也连不上 GitHub。这个服务�
 容器里找不到令牌，见 docs/调研/agent运行中读issue.md 第五之二节）。在工作流里用
 `python -m repoaegis.issue_service` 在后台启动，只用标准库。
 
-规则（2026-11-01、11-02 定，见 docs/agent读到的内容.md 第五节）：不限篇数、不限层数，也不看剩余接口额度，
-GitHub 拒绝时把原因交回；每一篇单独把关，比开工前检查对被打标签 issue 的还严：被打标签的 issue
-有打标签的人担保，没改过的不看作者，被提醒过、重新打标签也能放行；这里读的没人担保，没改过的也要看作者，
-最后写或改的人里有一个没有写权限就不给看。
+规则（2026-11-01、11-02 定，见 docs/开工前检查.md 第十一节）：不限篇数、不限层数，也不看剩余接口额度，
+GitHub 拒绝时把原因交回；每一篇单独把关，比被打标签的 issue 严：被打标签的 issue 有打标签的人担保，
+开工前检查不查是谁写、谁改的（2026-12-01 起）；这里读的没人担保，最后写或改的人里有一个没有写权限就不给看。
 容器里任何命令都能访问这个端口，不只是 read_issue_ref，所以规则全在这里执行，不靠工具那边。
 
-一次请求走的路（和 docs/agent读到的内容.md 第五节的流程图一致，第 1、2、8 步在 read_issue_ref 里）：
+一次请求走的路（和 docs/开工前检查.md 第十一节的流程图一致，第 1、2、8 步在 read_issue_ref 里）：
 
   第 3 步  收请求，只认 /issue/编号；读过的直接给。            Handler、IssueService.answer
   第 4 步  问 GitHub：这个编号在本仓库是 issue、PR，还是没有。   ask_github
@@ -28,8 +27,8 @@ import traceback
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from repoaegis.content_check import Issue, Source, Version, omit_media, version_at
-from repoaegis.precheck import GitHub
+from repoaegis.issue_content import Issue, Source, Version, omit_media, version_at
+from repoaegis.github_api import GitHub
 from repoaegis.sanitize import sanitize_body, sanitize_title
 
 DEFAULT_PORT = 18080
@@ -101,7 +100,7 @@ class IssueService:
 
     def _record(self, number: int, found: dict, cached: bool = False) -> None:
         # 按规则，不给看时是谁写的（writers）只该进日志、不交回 agent。但现在 found 里带着 writers，
-        # 会随回答交回容器（工具本身不显示，容器里的命令直接访问端口就能看到），要改，见 docs/agent读到的内容.md 第八节
+        # 会随回答交回容器（工具本身不显示，容器里的命令直接访问端口就能看到），要改，见 docs/开工前检查.md 第十四节
         line = {"at": datetime.now(UTC).isoformat(timespec="seconds"), "number": number, "cached": cached,
                 **{key: found[key] for key in ("read", "skipped", "writers", "error") if key in found}}
         print(json.dumps(line, ensure_ascii=False), file=self._log, flush=True)

@@ -4,7 +4,7 @@
 
 - 每条命令单独开一个 bash 进程，在仓库根目录执行；cd、export 不会留到下一条（照 mini-swe-agent）。
 - 不设命令黑白名单，安全靠沙箱和发布前的产出检查。
-- 命令只看到白名单里的环境变量，不继承主程序的全部环境（2026-10-27 定，见 repoaegis.sandbox.env）。
+- 命令只看到白名单里的环境变量，不继承主程序的全部环境（2026-10-27 定，见 repoaegis.command_env）。
 - 超时默认 120 秒，agent 可以传 timeout 调大，最多 600 秒（照 Claude Code 的 Bash 工具）。
   还不能超过这次运行剩下的时间（2026-11-03 定）：快到 60 分钟时启动的长命令，否则会跑过 AWF 的 65 分钟，
   整个程序被杀、轨迹没有结尾。剩下不到 1 秒就不再执行，直接告诉模型没时间了。
@@ -22,7 +22,7 @@ import signal
 import subprocess
 from collections.abc import Callable
 
-from repoaegis.sandbox.env import command_env
+from repoaegis.command_env import command_env
 from repoaegis.tools import Tool, ToolResult
 
 DEFAULT_TIMEOUT = 120
@@ -53,7 +53,7 @@ PARAMETERS = {
 class Bash:
     """在 workdir 里执行命令。output_dir 存完整输出，要放在仓库外面，免得混进 git diff。
 
-    env 是命令能看到的全部环境变量；为 None 时按白名单生成（见 repoaegis.sandbox.env），
+    env 是命令能看到的全部环境变量；为 None 时按白名单生成（见 repoaegis.command_env），
     不会继承本进程的全部环境。
 
     time_left 返回这次运行还剩多少秒，每条命令的超时不超过它；为 None 时不限（单元测试用）。

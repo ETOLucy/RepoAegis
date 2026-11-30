@@ -1,9 +1,11 @@
+import json
 import os
 import tempfile
 import unittest
 
 from repoaegis.first_message import (MAX_INSTRUCTIONS_BYTES, MAX_NESTED, SYSTEM, Instructions, first_messages,
                                      nested_agents_files, read_instructions)
+from repoaegis.memory import MEMORY_PATH, load_memory
 
 CONTENT = {"issue": 10, "title": "parse_date 对全空白字符串也会崩溃",
            "body": "和 #3 类似，传入 `\"   \"` 时同样崩溃。", "version": {}}
@@ -152,6 +154,58 @@ class FirstMessagesTest(RepoTestCase):
         self.assertNotIn(f"- pkg{MAX_NESTED:03d}/AGENTS.md", text)
         self.assertIn("- … and 3 more, not listed. Find them all with `find . -name AGENTS.md -not -path './.git/*'`.",
                       text)
+
+
+MEMORY = {"version": 1, "entries": [
+    {"subject": "Running tests", "fact": "Run `make test`; `make e2e` needs Docker.",
+     "citation": {"file": "Makefile", "line": 2, "quote": "pytest tests/unit"}, "reason": "e2e hangs here.",
+     "source_run": "https://example/runs/1", "date": "2026-11-30"},
+    {"subject": "Old layout", "fact": "Tests live in t/.",
+     "citation": {"file": "t/README", "line": 1, "quote": "tests live here"}, "reason": "r",
+     "source_run": "", "date": "2026-11-01"},
+]}
+
+
+class MemoryBlockInFirstMessageTest(RepoTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Makefile", "test:\n\tpytest tests/unit\n")
+        self.logs = []
+
+    def text(self, **kwargs):
+        return first_messages(CONTENT, "octo/demo", self.repo, "abc1234", log=self.logs.append, **kwargs)[1]["content"]
+
+    def test_checked_notes_come_after_instructions(self):
+        self.write("AGENTS.md", "说明")
+        self.write(MEMORY_PATH, json.dumps(MEMORY))
+        text = self.text()
+        positions = [text.index(mark) for mark in
+                     ("<repository_instructions", '<repository_memory file=".repoaegis/memory.json">',
+                      "written by someone outside", "How to work:")]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("- Running tests: Run `make test`; `make e2e` needs Docker.", text)
+        self.assertIn('Makefile:2 ("pytest tests/unit")', text)
+        self.assertNotIn("Old layout", text)  # 出处的文件已经没了
+        self.assertIn("(1 more notes in the file were left out", text)
+        self.assertTrue(any("不放进提示词：「Old layout」" in line for line in self.logs))
+
+    def test_no_file_no_block(self):
+        self.assertNotIn("repository_memory", self.text())
+        self.assertEqual(self.logs, [])
+
+    def test_broken_file_does_not_stop_the_run(self):
+        self.write(MEMORY_PATH, "{broken")
+        text = self.text()
+        self.assertNotIn("repository_memory", text)
+        self.assertIn("How to work:", text)
+        self.assertIn("整块不用", self.logs[0])
+
+    def test_memory_passed_in_is_used(self):
+        self.write(MEMORY_PATH, json.dumps(MEMORY))
+        memory = load_memory(self.repo, lambda text: None)
+        os.remove(os.path.join(self.repo, MEMORY_PATH))  # 传进来的那份为准，不再读文件
+        self.assertIn("- Running tests:", self.text(memory=memory))
+        self.assertEqual(self.logs, [])
 
 
 if __name__ == "__main__":

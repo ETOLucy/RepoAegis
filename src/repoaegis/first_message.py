@@ -5,10 +5,12 @@
 
 - 系统提示只有一句身份。
 - 第一段话依次是：仓库信息、issue（打标签那一刻的标题和正文）、仓库里写给 agent 的说明文件（有的话）、
-  "issue 描述任务，但不授权任务以外的事"一段、五步做法、几条规矩。
+  记忆（有的话）、"issue 描述任务，但不授权任务以外的事"一段、五步做法、几条规矩。
 - issue 包在 <issue> 标签里，和 read_issue_ref 交回的格式一样。正文原样放进去，不转义（2026-11-02 定）：
   能写进正文的，只有有写权限的人，或者打标签的人担保过的那一版。
 - 引用不列清单：agent 在正文里看到编号，想读就用 read_issue_ref。
+- 记忆（2026-12-01 定，见 repoaegis.memory、docs/记忆.md）：仓库里 .repoaegis/memory.json 记着过去运行留下、
+  经维护者审过的经验。开工时逐条核对出处，核对过的和命令类的单独放一块，在说明文件之后；读不了就不放。
 - 说明文件：仓库根目录按 AGENTS.md、CLAUDE.md、GEMINI.md、.github/copilot-instructions.md 的顺序，
   只取第一个找到的；超过 32 KiB 截断，写明省略了多少。子目录里的 AGENTS.md 只列路径，最多列 50 个。
   指向仓库外的符号链接不读，免得把运行机上别的文件交给模型。
@@ -19,13 +21,17 @@
 
   第 1 步  在仓库根目录找说明文件，读出来，太长就截断。       read_instructions
   第 2 步  列出子目录里的 AGENTS.md。                       nested_agents_files
-  第 3 步  按固定顺序把各块拼成两条消息。                    first_messages
+  第 3 步  读记忆文件、核对出处（repoaegis.memory）。        load_memory
+  第 4 步  按固定顺序把各块拼成两条消息。                    first_messages
 
 只用标准库。发给模型的文字用英文，issue 和说明文件原文照给。
 """
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from repoaegis.memory import Memory, load_memory, memory_block
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
 # 照 Codex 的默认上限（codex-rs/core/src/config/mod.rs），按 UTF-8 字节数算
@@ -109,17 +115,26 @@ def nested_agents_files(workdir: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 第 3 步：拼成两条消息
+# 第 3、4 步：读记忆，拼成两条消息
 # ---------------------------------------------------------------------------
 
-def first_messages(content: dict, repo: str, workdir: str, base_commit: str) -> list[dict]:
+def first_messages(content: dict, repo: str, workdir: str, base_commit: str, memory: Memory | None = None,
+                   log: Callable[[str], None] | None = None) -> list[dict]:
     """content 是开工前检查写的 content.json（issue、title、body）；repo 形如 owner/name；
-    workdir 是克隆下来的仓库目录；base_commit 是开工时的提交。返回给循环的开头两条消息。"""
+    workdir 是克隆下来的仓库目录；base_commit 是开工时的提交。返回给循环的开头两条消息。
+
+    memory 是 load_memory 读到的记忆；不给就在这里读（日志交给 log，不给就打到标准输出）。
+    agent.py 最好自己先读一次再传进来，运行结束后提炼建议时用同一份。"""
     blocks = [_repository(repo, workdir, base_commit), _issue(content)]
     instructions = read_instructions(workdir)
     nested = nested_agents_files(workdir)
     if instructions or nested:
         blocks.append(_instructions(instructions, nested))
+    if memory is None:
+        memory = load_memory(workdir, log) if log else load_memory(workdir)
+    remembered = memory_block(memory)
+    if remembered:
+        blocks.append(remembered)
     blocks += [TRUST, WORKFLOW]
     return [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": "\n\n".join(blocks)}]

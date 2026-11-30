@@ -4,7 +4,7 @@
 
 ## 一、为什么查
 
-现在的规则（[agent读到的内容](../agent读到的内容.md) 第五节，2026-10-26 定）：开工前拿令牌的检查作业只抓被打标签 issue 直接引用的那些 issue，被引用的 issue 里又引用了别的 issue 就不开工；agent 那边没有令牌，用 `read_issue_ref` 读预先抓好的文件。2026-11-01 用户希望给 agent 足够的自由度，"能调几层是几层"，同时保证安全，问别的项目怎么做、安全怎么保证。另问：GitHub 那边的引用是怎么传过来、怎么知道是 issue 的。
+现在的规则（[agent读到的内容](../开工前检查.md) 第十一节，2026-10-26 定）：开工前拿令牌的检查作业只抓被打标签 issue 直接引用的那些 issue，被引用的 issue 里又引用了别的 issue 就不开工；agent 那边没有令牌，用 `read_issue_ref` 读预先抓好的文件。2026-11-01 用户希望给 agent 足够的自由度，"能调几层是几层"，同时保证安全，问别的项目怎么做、安全怎么保证。另问：GitHub 那边的引用是怎么传过来、怎么知道是 issue 的。
 
 之前的相关调研：[issue引用与打标签前后的修改](issue引用与打标签前后的修改.md)（引用一般套几层、谁写的，实测）、[Actions里运行agent的安全做法](Actions里运行agent的安全做法.md)。
 
@@ -52,12 +52,12 @@ agent 在运行中可以随意调用 GitHub 的读工具，但令牌不在 agent
 ### GitHub 平台：引用怎么传过来
 
 - 通过接口拿到的 issue 正文是原始 Markdown 文字，`#3` 就是三个字符；GitHub 只在网页显示时才把它变成链接【一手 `autolinked-references-and-urls.md:29-37`】。所以程序要自己从文字里认出引用。
-- 认出编号后，用 GraphQL 的 `issueOrPullRequest(number)` 查，返回类型只可能是 `Issue` 或 `PullRequest`，查不到返回空【一手：接口自省；实测：测试仓库里 3→Issue、7→PullRequest、9999→空】。RepoAegis 的 `content_check.py` 就是这么查的。
+- 认出编号后，用 GraphQL 的 `issueOrPullRequest(number)` 查，返回类型只可能是 `Issue` 或 `PullRequest`，查不到返回空【一手：接口自省；实测：测试仓库里 3→Issue、7→PullRequest、9999→空】。RepoAegis 的 `issue_content.py` 就是这么查的。
 - GitHub 另外记录"被谁引用"：被引用的 issue 的时间线里有 `cross-referenced` 事件，写明是哪个 issue 或 PR 引用了它【一手 `issue-event-types.md:242-269`；实测】。但这是反方向的，没有"我引用了谁"的接口，所以要知道一个 issue 引用了谁，还是得解析它的正文【推断】。
 
 ### 不是指 issue 的 `#3` 怎么办（2026-11-01 补查）
 
-**各家怎么认。** OpenHands 旧 resolver 的 `extract_issue_references`：先删代码块、行内代码、带 `#数字` 的网址，再用正则找前面不是字母数字、后面跟空白或标点的 `#数字`【一手 `openhands/resolver/utils.py:135-151`，提交 `e7934ea6`】。gh-aw 只在配置了允许的仓库时，把代码以外的 `#编号` 和 `owner/repo#编号` 包进反引号，用的正则是前面不是字母数字的 `#\w+`【一手 `actions/setup/js/sanitize_content_core.cjs:1288-1330`】。claude-code-action 不找引用。GitHub 文档只列了五种会自动变成链接的写法（完整网址、`#26`、`GH-26`、`用户名/仓库#26`、`组织/仓库#26`），没写边界规则【一手 `autolinked-references-and-urls.md:29-37`】。RepoAegis 的 `content_check.find_references` 按这五种写法认，先删代码和 HTML 注释。
+**各家怎么认。** OpenHands 旧 resolver 的 `extract_issue_references`：先删代码块、行内代码、带 `#数字` 的网址，再用正则找前面不是字母数字、后面跟空白或标点的 `#数字`【一手 `openhands/resolver/utils.py:135-151`，提交 `e7934ea6`】。gh-aw 只在配置了允许的仓库时，把代码以外的 `#编号` 和 `owner/repo#编号` 包进反引号，用的正则是前面不是字母数字的 `#\w+`【一手 `actions/setup/js/sanitize_content_core.cjs:1288-1330`】。claude-code-action 不找引用。GitHub 文档只列了五种会自动变成链接的写法（完整网址、`#26`、`GH-26`、`用户名/仓库#26`、`组织/仓库#26`），没写边界规则【一手 `autolinked-references-and-urls.md:29-37`】。RepoAegis 的 `issue_content.find_references` 按这五种写法认，先删代码和 HTML 注释。
 
 **Copilot cloud agent**（闭源，只能看文档）：文档里没有任何"怎么从正文里认出引用"的说明【一手：grep `content/copilot` 无结果】。它默认开着 GitHub MCP 服务器，令牌只读、只限当前仓库【一手 `content/copilot/how-tos/copilot-on-github/customize-copilot/configure-mcp-servers.md:358`】，所以"#3 是不是引用、要不要读"是**模型自己看正文判断**，想读就调读 issue 的工具，读几层不限【推断】。它的防护写在 `risks-and-mitigations.md:34-56`：只有有写权限的人能触发，没有写权限者的评论"永远不交给 agent"，传给 agent 的用户输入会先滤掉隐藏字符（如 HTML 注释），外网有防火墙，只能推一个分支、只开草稿 PR。这些说的都是"触发它的 issue 和评论"；agent 运行中用工具读到的其他 issue 会不会同样按作者过滤、滤隐藏字符，文档没写，cloud agent 文档里也没出现锁定模式【待验证】。
 
@@ -82,7 +82,7 @@ agent 在运行中可以随意调用 GitHub 的读工具，但令牌不在 agent
 
 把"只读一层、多于一层就不开工"改成"**顺着引用一层层往下抓，抓满上限为止，agent 想读哪篇读哪篇**"：
 
-1. **开工前一层层抓。** 检查作业从被打标签的 issue 开始，按层往下找引用（先抓完第一层，再抓第二层……），每一篇照现在的规则单独把关：只抓本仓库的 issue（PR、讨论区、别的仓库只列编号）；读打标签那一刻的版本；最后修改人没有写权限的不读、也不顺着它往下找；清洗、去图片。这些代码 `content_check.py` 里都有，只是从"一层"改成循环。
+1. **开工前一层层抓。** 检查作业从被打标签的 issue 开始，按层往下找引用（先抓完第一层，再抓第二层……），每一篇照现在的规则单独把关：只抓本仓库的 issue（PR、讨论区、别的仓库只列编号）；读打标签那一刻的版本；最后修改人没有写权限的不读、也不顺着它往下找；清洗、去图片。这些代码 `issue_content.py` 里都有，只是从"一层"改成循环。
 2. **不再因为层数不开工。** 去掉"多于一层就不开工"这条。
 3. **按总量设上限，不按层数。** 比如最多 20 篇、合计 32,000 字节（约 8,000 token），按层由近到远抓，抓满就停，没抓的只列编号和原因（"超出上限"）。之前的实测里，最长的链是 black 仓库，顺着"总目录"式 issue 能抓出 200 篇左右，上限就是防这种情况；具体数值待定。
 4. **agent 一层层看。** 第一条消息仍只列第一层的编号、标题、状态。agent 用 `read_issue_ref` 读一篇时，返回里附上这篇又引用了哪些、各自能不能读，agent 想往下读就接着调。`read_issue_ref` 的参数和读不到时的说明不变，只是能读的范围从"第一层"变成"抓到的所有篇"。

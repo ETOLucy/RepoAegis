@@ -7,11 +7,29 @@ docs/agent怎么干活.md 第一节）：
 - 回复里没有工具调用就打回去提醒，连续 3 次按出错结束：DeepSeek 不能强制模型调用工具。
 - 用时累计 60 分钟、token 累计到上限就停。上限按 token 总数算、往宽了设是 10-31 定的；
   默认 2000 万是暂填的，要在测试仓库实测一次运行用多少再定。每次调模型之前检查，所以最后一次回复要的工具照样执行完，
-  刚好在这一步交卷算交上（照 OpenHands）。暂停后接着做时，之前用掉的时间由 seconds_used 传进来。
+  刚好在这一步交卷算交上（照 OpenHands）。seconds_used 是开工前已经用掉的时间，以后从 checkpoint 接着做时用。
 - token 按账单算：每次调用的输入（含命中缓存的）加输出（含思考的），不按钱算。
 - 不设步数上限，不做卡死检测，不做遮蔽和摘要。
 - 模型调用失败（临时错误由模型那边自己重试，重试完还失败）或对话超长，按出错结束。
 - 工具抛异常说明环境坏了，按出错结束（见 repoaegis.tools）。
+
+交卷后的钩子 on_submit（2026-12-01 为交卷后审查加，见 repoaegis.review）：交卷那一刻调用它，
+它返回 AfterSubmit。带着文字就把文字作为一条 user 消息追加进对话、接着循环（打回去再改）；不带就照常结束。
+- 整次运行仍只有一个 run_end；钩子自己调模型用的 token 也算进上限，用时本来就在同一个时钟里。
+- 同一条回复里交卷之后的工具调用没有执行；打回时要给每个补一条"没有执行"的工具结果，
+  否则对话里的工具调用缺结果，下一次调模型会被接口拒绝。
+- 打回以后没能再交卷（超时、到上限、出错），按打回前交上的那一版结束：那一版的补丁和汇报已经写进输出目录，
+  不该因为多审了一次而作废。发布时要用输出目录里的补丁，不能用工作区，工作区里是改到一半的样子。
+- 钩子自己抛异常时按已交卷结束，记一条出错说明。
+
+运行中的回退点 checkpoints（2026-12-01 加，存档和恢复文件见 repoaegis.snapshots，工具见 repoaegis.tools.rewind）：
+- 开工时存第 0 号点；之后每一步的工具全部执行完再存，文件没变就不存。存了就在这一步最后一条消息末尾加
+  `[checkpoint N saved]`，并写一条 checkpoint 事件。存失败只记一条警告，不影响运行。
+- rewind 工具成功时，同一回复里它后面的工具调用不执行（记成跳过），对话截回到那个点存下时的长度，
+  再追加工具给的那条 user 消息，写一条 rewind 事件。之前的记录一条不改，照 Codex 只追加标记。
+  这一步不再存点：文件已经和那个点一样。
+- 交卷被打回时：先 set_floor（不许退回到打回之前），再强制存一个点，提示加在打回消息的末尾。
+- 用时、token 照常累计，回退不退还；轨迹里被截掉的那一段，由 langfuse_upload 按 rewind 事件标成丢弃。
 
 每一步写进轨迹文件（格式见 repoaegis.langfuse_upload 的说明），同时往标准输出打一行，
 在 Actions 页面上能实时看到。轨迹的第一行 run_start 由调用方写，它知道仓库、issue 这些信息。
@@ -24,6 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from repoaegis.snapshots import Snapshots
 from repoaegis.tools import Tool, call_tool
 
 DEFAULT_SECONDS = 60 * 60
@@ -34,6 +53,9 @@ FULL_OUTPUT_BYTES = 2 * 1024 * 1024
 
 NO_TOOL_MESSAGE = ("Your last reply did not call any tool. Every reply must call exactly the tools you need next. "
                    "When the work is done, or you decide not to change anything, call `submit`.")
+SKIPPED_TEXT = "Not run: `submit` earlier in this reply submitted the work."
+SKIPPED_REWIND_TEXT = "Not run: `rewind` earlier in this reply went back to an earlier checkpoint."
+CHECKPOINT_HINT = "[checkpoint {number} saved]"
 
 
 @dataclass(frozen=True)
@@ -76,6 +98,17 @@ class Outcome:
     reason: str
 
 
+@dataclass(frozen=True)
+class AfterSubmit:
+    """交卷后钩子的回答。"""
+    message: str | None = None  # 不为 None：作为 user 消息追加进对话，接着循环；为 None：照常结束
+    tokens: int = 0  # 钩子自己调模型用掉的 token，算进这次运行的上限
+
+
+# 交卷后的钩子：收到 submit 交卷那次的 details（含 has_changes、patch_path、report_path）和这次运行还剩的秒数
+OnSubmit = Callable[[dict, float], AfterSubmit]
+
+
 class Trajectory:
     """轨迹文件：每行一个 JSON。每写一行就刷到磁盘，进程被强杀时前面的记录还在。"""
 
@@ -99,26 +132,38 @@ class _State:
     no_tool_replies: int = 0
     step: int = 0
     outcome: Outcome | None = None
+    sent_back: Outcome | None = None  # 交卷后被钩子打回时，那次交卷的结局
 
 
 def run(model: Model, tools: dict[str, Tool], messages: list[dict], trajectory: Trajectory,
         limits: Limits = Limits(), seconds_used: float = 0.0,
-        clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print) -> Outcome:
-    """跑到结束，返回结局。messages 是开头的系统提示和任务，循环往里追加，调用方可以拿来存档。"""
+        clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
+        on_submit: OnSubmit | None = None, checkpoints: Snapshots | None = None) -> Outcome:
+    """跑到结束，返回结局。messages 是开头的系统提示和任务，循环往里追加，回退时截短。
+
+    on_submit 是交卷后的钩子，checkpoints 是运行中的回退点，见模块说明；都可以不给。
+    """
     specs = [tool.spec() for tool in tools.values()]
     state = _State(started=clock(), seconds_used=seconds_used)
+    _save(checkpoints, messages, state, trajectory, log)  # 第 0 号点：开工那一刻
     try:
         while state.outcome is None:
-            state.outcome = _step(model, tools, specs, messages, trajectory, limits, state, clock, log)
+            state.outcome = _step(model, tools, specs, messages, trajectory, limits, state, clock, log, on_submit,
+                                  checkpoints)
     except Exception as exc:  # 循环自己的毛病也要留下结局，收尾作业才知道发生了什么
         state.outcome = Outcome("error", f"主循环出错：{type(exc).__name__}: {exc}")
+    if state.sent_back and state.outcome.outcome not in ("submitted", "no_change"):
+        state.outcome = Outcome(state.sent_back.outcome,
+                                f"{state.sent_back.reason}；被打回修改后没能再交卷（{state.outcome.reason}），"
+                                f"按打回前交上的那一版算")
     trajectory.write({"type": "run_end", "time": now(), "outcome": state.outcome.outcome,
                       "reason": state.outcome.reason, "report": ""})
     log(f"结束：{state.outcome.outcome}，{state.outcome.reason}")
     return state.outcome
 
 
-def _step(model, tools, specs, messages, trajectory, limits, state, clock, log) -> Outcome | None:
+def _step(model, tools, specs, messages, trajectory, limits, state, clock, log, on_submit=None,
+          checkpoints=None) -> Outcome | None:
     """走一步：检查上限 → 调模型 → 执行工具。返回结局表示结束，None 表示继续。"""
     elapsed = state.seconds_used + clock() - state.started
     if elapsed >= limits.seconds:
@@ -178,13 +223,95 @@ def _step(model, tools, specs, messages, trajectory, limits, state, clock, log) 
         log(f"[第 {state.step} 步] {name} {clock() - tick:.1f} 秒{_status(result)}：{_brief(arguments)}")
 
         if result.details.get("submitted"):
-            skipped = len(calls) - index - 1
-            if skipped:
-                _note(trajectory, log, f"已交卷，同一回复里后面的 {skipped} 个工具调用没有执行")
-            if not result.details.get("has_changes"):
-                return Outcome("no_change", "agent 交卷了，没有改动代码")
-            return Outcome("submitted", "agent 交卷了")
+            outcome = (Outcome("submitted", "agent 交卷了") if result.details.get("has_changes")
+                       else Outcome("no_change", "agent 交卷了，没有改动代码"))
+            skipped = calls[index + 1:]
+            after = _after_submit(on_submit, result.details, limits, state, clock, trajectory, log)
+            if after.message is None:
+                if skipped:
+                    _note(trajectory, log, f"已交卷，同一回复里后面的 {len(skipped)} 个工具调用没有执行")
+                return outcome
+            # 打回去再改：没执行的工具调用补上结果，再追加打回的消息
+            _skip(skipped, SKIPPED_TEXT, messages, trajectory, state)
+            messages.append({"role": "user", "content": after.message})
+            state.sent_back = outcome
+            log(f"[第 {state.step} 步] 交卷后被打回，接着改")
+            if checkpoints is not None:
+                # 不许退回到打回之前；强制存一个点，agent 至少能退回到刚收到审查意见的时候
+                checkpoints.set_floor()
+                _save(checkpoints, messages, state, trajectory, log, force=True)
+            return None
+
+        if result.details.get("rewound"):
+            _rewind(result.details, calls[index + 1:], messages, trajectory, state, log)
+            return None
+    _save(checkpoints, messages, state, trajectory, log)
     return None
+
+
+def _skip(calls, text, messages, trajectory, state, answer=True) -> None:
+    """同一回复里没执行的工具调用：轨迹里各记一条跳过；answer 时给每个补一条工具结果，免得接口拒绝。"""
+    for rest in calls:
+        function = rest.get("function") or {}
+        trajectory.write({"type": "tool_call", "step": state.step, "call_id": rest.get("id"),
+                          "name": function.get("name") or "", "arguments": function.get("arguments") or "",
+                          "start": now(), "end": now(), "text": text, "error": False, "details": {"skipped": True}})
+        if answer:
+            messages.append({"role": "tool", "tool_call_id": rest.get("id"), "content": text})
+
+
+def _rewind(details, skipped, messages, trajectory, state, log) -> None:
+    """rewind 工具已经把文件退回去了，这里截对话、追加消息、写 rewind 事件。
+
+    跳过的调用先记进轨迹再写 rewind 事件：它们和这一步一起被截掉，langfuse_upload 按顺序重放时才对得上。
+    """
+    _skip(skipped, SKIPPED_REWIND_TEXT, messages, trajectory, state, answer=False)
+    count = details["message_count"]
+    dropped = len(messages) - count
+    del messages[count:]
+    messages.append({"role": "user", "content": details["message"]})
+    trajectory.write({"type": "rewind", "time": now(), "step": state.step, "checkpoint": details["checkpoint"],
+                      "checkpoint_step": details["checkpoint_step"], "reason": details["reason"],
+                      "commit": details["commit"], "files_match": details["files_match"],
+                      "dropped_messages": dropped, "rewinds_used": details["rewinds_used"],
+                      "rewinds_left": details["rewinds_left"], "message": details["message"]})
+    log(f"[第 {state.step} 步] 退回第 {details['checkpoint']} 号点（存于第 {details['checkpoint_step']} 步之后），"
+        f"丢弃 {dropped} 条消息，还能退 {details['rewinds_left']} 次：{_brief(details['reason'])}")
+
+
+def _save(checkpoints, messages, state, trajectory, log, force=False) -> None:
+    """存一个回退点；存了就在最后一条消息末尾加提示，写 checkpoint 事件。存失败只记警告：回退是锦上添花。"""
+    if checkpoints is None:
+        return
+    try:
+        point = checkpoints.save(len(messages), state.step, force=force)
+    except Exception as exc:
+        where = f"第 {state.step} 步之后" if state.step else "开工时"
+        _note(trajectory, log, f"{where}没能存回退点：{type(exc).__name__}: {exc}", "WARNING")
+        return
+    if point is None:
+        return
+    # 第 0 号点存在开工那一刻，最后一条是任务本身，不加提示；工具说明里写了 0 号是开工时的样子
+    hint = CHECKPOINT_HINT.format(number=point.number) if state.step else None
+    if hint:
+        messages[-1]["content"] = f"{messages[-1].get('content') or ''}\n\n{hint}"
+    trajectory.write({"type": "checkpoint", "time": now(), "step": state.step, "number": point.number,
+                      "commit": point.commit, "message_count": point.message_count, "hint": hint})
+    log(f"[第 {state.step} 步] 存回退点 {point.number}" if state.step else "存回退点 0（开工时的样子）")
+
+
+def _after_submit(on_submit, details, limits, state, clock, trajectory, log) -> AfterSubmit:
+    """交卷后调钩子。钩子出错不能毁掉已经交上的卷，记一条说明，当作照常结束。"""
+    if on_submit is None:
+        return AfterSubmit()
+    left = limits.seconds - (state.seconds_used + clock() - state.started)
+    try:
+        after = on_submit(details, left)
+    except Exception as exc:
+        _note(trajectory, log, f"交卷后的处理出错，按已交卷结束：{type(exc).__name__}: {exc}", "ERROR")
+        return AfterSubmit()
+    state.tokens += after.tokens
+    return after
 
 
 def _stop(trajectory, log, outcome: str, reason: str) -> Outcome:

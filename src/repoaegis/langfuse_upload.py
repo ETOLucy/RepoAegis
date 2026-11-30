@@ -21,7 +21,19 @@
   调用失败时没有 response，error 写原因
 - tool_call：step、call_id、name、arguments（模型给的参数原文）、start、end、text（交给模型的文字）、
   error、details（ToolResult.details）、可选 full_output（交给模型的被截断时，完整输出）
-- note：time、text、可选 level（WARNING 或 ERROR），例如被撤标签暂停、达到上限
+  被打回时同一回复里交卷之后没执行的调用、回退时同一回复里 rewind 之后没执行的调用也各记一条，details 里 skipped 为 true
+- checkpoint：存了一个运行中的回退点（repoaegis.snapshots）。time、step（存在第几步之后，0 是开工那一刻）、
+  number（编号）、commit（快照提交）、message_count（存时对话有几条消息）、hint（加在那一步最后一条消息末尾、
+  给 agent 看的提示，第 0 号点为 null）
+- rewind：agent 用 rewind 工具退回了某个点。只追加这一条，之前的记录不改（照 Codex）：从那个点的 checkpoint
+  事件之后到这一条之前的记录都被丢弃了。time、step、checkpoint（退回到第几号点）、checkpoint_step（那个点存在第几步之后）、
+  reason（agent 写的理由）、commit、files_match（恢复后文件是否和快照完全一致）、dropped_messages（截掉几条消息）、
+  rewinds_used、rewinds_left、message（截完后追加给 agent 的 user 消息）
+- review：交卷后审查（repoaegis.review）。round（第几轮）、start、end、messages（发给审查者的对话）、
+  response（审查者回的消息，调用失败时为 null）、usage、finish_reason、retries、verdict（approve 或 revise）、
+  findings（每条 file、problem、suggestion）、error（审查出错的原因，没出错为 null）、patch_truncated、
+  sent_back（是否打回给 agent）、message（打回时追加给 agent 的 user 消息，没打回为 null）
+- note：time、text、可选 level（WARNING 或 ERROR），例如达到上限
 - delivery：name、start、end、ok、result（一句话）、可选 url
 - run_end：time、outcome（见 OUTCOMES）、reason、report（给人看的结论）
 """
@@ -49,7 +61,6 @@ TIMEOUT_SECONDS = 60
 OUTCOMES = {
     "submitted": "已交卷",
     "no_change": "交卷了但没有改动",
-    "paused": "已暂停",
     "timeout": "超时",
     "limit": "达到上限",
     "error": "出错",
@@ -57,7 +68,7 @@ OUTCOMES = {
     "unfinished": "轨迹中途结束",
 }
 OUTCOME_LEVELS = {"error": "ERROR", "delivery_failed": "ERROR", "unfinished": "ERROR",
-                  "timeout": "WARNING", "limit": "WARNING", "paused": "WARNING"}
+                  "timeout": "WARNING", "limit": "WARNING"}
 
 FINISH_REASONS = {
     "stop": "模型自己结束了回答",
@@ -83,7 +94,18 @@ DETAIL_LABELS = {
     "lint_errors": "lint 报错", "reverted": "改动已撤回", "diff": "改动",
     "has_changes": "有改动", "patch_bytes": "补丁大小（字节）", "submitted": "已交卷",
     "patch_path": "补丁文件", "report_path": "汇报文件",
+    "skipped": "没有执行（同一回复里前面的 submit 已交卷或 rewind 已回退）",
+    # rewind 工具
+    "rewound": "已回退", "refused": "拒绝原因", "checkpoint": "退回到第几号点", "checkpoint_step": "回退点存在第几步之后",
+    "reason": "agent 写的理由", "message_count": "对话截到第几条消息", "commit": "快照提交",
+    "files_match": "恢复后文件和快照完全一致", "rewinds_used": "已回退次数", "rewinds_left": "还能回退几次",
+    "message": "回退后追加给 agent 的消息",
 }
+
+REFUSED = {"arguments": "参数不对", "limit": "回退次数用完了", "time": "剩余时间不够",
+           "checkpoint": "没有这个点、点已作废、在交卷被打回之前，或保存点的 git 引用被改过", "git": "恢复文件时 git 出错"}
+
+VERDICTS = {"approve": "通过", "revise": "要求修改"}
 
 
 def explain_exit(command: str, code: int) -> str:
@@ -167,6 +189,8 @@ def _detail_value(key: str, value, details: dict, command: str):
         if value is None:
             return "无（超时被停止）" if details.get("timed_out") else "无"
         return f"{value}（{explain_exit(command, value)}）"
+    if key == "refused" and value in REFUSED:
+        return f"{value}（{REFUSED[value]}）"
     if isinstance(value, bool):
         return "是" if value else "否"
     return value
@@ -241,15 +265,20 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
 
     model_calls = [e for e in events if e.get("type") == "model_call"]
     tool_calls = [e for e in events if e.get("type") == "tool_call"]
+    reviews = [e for e in events if e.get("type") == "review"]
     tool_errors = sum(1 for e in tool_calls if e.get("error"))
-    usages = [usage_details(e.get("usage")) or {} for e in model_calls]
+    # 审查用的 token 也算进合计，和主循环算上限的口径一致
+    usages = [usage_details(e.get("usage")) or {} for e in model_calls + reviews]
     total_tokens = sum(sum(u.values()) for u in usages)
     seconds = (_ns(end["time"]) - _ns(start["time"])) / 1e9
 
     messages = list(start.get("messages") or [])
     task = next((m.get("content") for m in messages if m.get("role") == "user"), None)
+    reviewed = f"、审查 {len(reviews)} 次" if reviews else ""
+    rewinds = sum(1 for e in events if e.get("type") == "rewind")
+    rewound = f"、回退 {rewinds} 次（被丢弃的步骤也算在上面的次数里）" if rewinds else ""
     summary = (f"结局：{label}。{end.get('reason') or ''}\n\n{end.get('report') or ''}\n\n"
-               f"共调用模型 {len(model_calls)} 次、工具 {len(tool_calls)} 次（其中 {tool_errors} 次出错），"
+               f"共调用模型 {len(model_calls)} 次、工具 {len(tool_calls)} 次（其中 {tool_errors} 次出错）{reviewed}{rewound}，"
                f"token 合计 {total_tokens}，用时 {seconds:.0f} 秒。").strip()
     root = builder.add(
         TRACE_NAME, "agent", start["time"], end["time"], None,
@@ -267,6 +296,8 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
     )
 
     deliveries = []
+    # 每个回退点存下时：重放出来的对话、那时 span 列表有多长。回退时据此把对话退回去、把之后的步骤收进"丢弃"组
+    points: dict[int, tuple[list, int]] = {}
     for event in events:
         kind = event.get("type")
         if kind == "model_call":
@@ -323,6 +354,25 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
                         metadata=metadata, level=level, status=status)
             messages = messages + [{"role": "tool", "tool_call_id": event.get("call_id"),
                                     "content": event.get("text") or ""}]
+        elif kind == "review":
+            _add_review(builder, root, start, event)
+            if event.get("message"):
+                messages = messages + [{"role": "user", "content": event["message"]}]
+        elif kind == "checkpoint":
+            if event.get("hint") and messages:
+                # 主循环把提示加在那一步最后一条消息末尾，重放时也加上，对话才和模型实际收到的一样
+                last = messages[-1]
+                messages = messages[:-1] + [{**last, "content": f"{last.get('content') or ''}\n\n{event['hint']}"}]
+            _add_checkpoint(builder, root, event)
+            points[event.get("number")] = (messages, len(builder.spans))
+        elif kind == "rewind":
+            saved = points.get(event.get("checkpoint"))
+            if saved is not None:
+                saved_messages, first = saved
+                _add_discarded(builder, root, event, first)
+                messages = saved_messages
+            messages = messages + [{"role": "user", "content": event.get("message") or ""}]
+            _add_rewind(builder, root, event)
         elif kind == "note":
             builder.add("note", "event", event["time"], event["time"], root, input=event.get("text"),
                         level=event.get("level"), status=event.get("text") if event.get("level") else None)
@@ -354,6 +404,87 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
         score["traceId"] = trace_id
         score["id"] = _hex(f"{trace_id}:score:{score['name']}", 32)
     return trace_id, builder.spans, scores
+
+
+def _add_review(builder: _Builder, root: str, start: dict, event: dict) -> None:
+    """交卷后审查：一次不带工具的模型调用，显示成一步 generation，输入是审查者看到的对话。"""
+    verdict = VERDICTS.get(event.get("verdict"), event.get("verdict"))
+    error = event.get("error")
+    if error:
+        conclusion = f"{verdict}（审查出错，按通过算）"
+    elif event.get("sent_back"):
+        conclusion = f"{verdict}，已打回给 agent 再改"
+    elif event.get("verdict") == "revise":
+        conclusion = f"{verdict}，已打回过一次，这次只记录"
+    else:
+        conclusion = verdict
+    extra = {}
+    if start.get("model"):
+        extra["langfuse.observation.model.name"] = start["model"]
+    if start.get("model_parameters"):
+        extra["langfuse.observation.model.parameters"] = _json(start["model_parameters"])
+    if usage_details(event.get("usage")):
+        extra["langfuse.observation.usage_details"] = _json(usage_details(event.get("usage")))
+    builder.add(
+        "review", "generation", event["start"], event["end"], root,
+        input={"messages": event.get("messages") or []}, output=event.get("response"),
+        metadata={"说明": "交卷后审查：审查者只看 issue 和最终补丁，看不到 agent 的对话过程",
+                  "第几轮": event.get("round"), "结论": conclusion, "意见": event.get("findings") or [],
+                  "审查出错": error, "补丁被截断": "是" if event.get("patch_truncated") else None,
+                  "结束原因": explain_finish(event.get("finish_reason")), "重试次数": event.get("retries")},
+        level="WARNING" if error else None,
+        status=f"审查出错，按通过算：{error}" if error else None, extra=extra,
+    )
+
+
+def _add_checkpoint(builder: _Builder, root: str, event: dict) -> None:
+    number, step = event.get("number"), event.get("step")
+    text = (f"存了第 {number} 号回退点：开工时的样子" if not step
+            else f"存了第 {number} 号回退点：第 {step} 步之后仓库文件的样子")
+    explain = "主程序用 git 给仓库文件存的快照（不含被 .gitignore 忽略的文件），agent 可以用 rewind 工具退回到这里"
+    builder.add("checkpoint", "event", event["time"], event["time"], root, input=text,
+                metadata={"说明": explain,
+                          "快照提交": event.get("commit"), "对话消息数": event.get("message_count"),
+                          "交给 agent 的提示": event.get("hint")})
+
+
+def _add_discarded(builder: _Builder, root: str, event: dict, first: int) -> None:
+    """回退点之后、这次回退之前的步骤收进一个"丢弃"组：只改它们的上级，不改内容（照 Codex 只追加标记）。
+
+    first 是那个回退点存下时 span 列表的长度；之后直接挂在根上的都收进来，早先回退留下的丢弃组也连组一起收进来。
+    """
+    moved = [span for span in builder.spans[first:] if span.get("parentSpanId") == root]
+    if not moved:
+        return
+    number, used = event.get("checkpoint"), event.get("rewinds_used")
+    steps = f"第 {(event.get('checkpoint_step') or 0) + 1}–{event.get('step')} 步"
+    tag = json.dumps(f"是，第 {used} 次回退时丢弃（退回第 {number} 号点）", ensure_ascii=False)
+    group = builder.add(
+        "discarded", "span", event["time"], event["time"], root, input={"理由": event.get("reason")},
+        output=f"这一段（{steps}）因为回退被丢弃：对话被截掉，之后的步骤看不到这里发生过什么；文件退回到第 {number} 号点。",
+        metadata={"说明": f"agent 第 {used} 次调用 rewind，退回到第 {number} 号回退点，这一段被丢弃",
+                  "agent 写的理由": event.get("reason"), "截掉的消息数": event.get("dropped_messages")})
+    builder.spans[-1]["startTimeUnixNano"] = str(min(int(span["startTimeUnixNano"]) for span in moved))
+    for span in moved:
+        span["parentSpanId"] = group
+        span["attributes"].append(_attribute("langfuse.observation.metadata.已丢弃", tag))
+
+
+def _add_rewind(builder: _Builder, root: str, event: dict) -> None:
+    number = event.get("checkpoint")
+    files_match = event.get("files_match", True)
+    explain = (f"agent 退回到第 {number} 号回退点（第 {event.get('checkpoint_step')} 步之后存的）："
+               "仓库文件恢复到那时的样子，对话截回到那里，再追加输出里这条消息。"
+               "装过的包、git 提交和暂存区、仓库外的改动没有恢复；用掉的时间和 token 照算")
+    builder.add(
+        "rewind", "event", event["time"], event["time"], root,
+        input={"退回到第几号点": number, "理由": event.get("reason")}, output=event.get("message"),
+        metadata={"说明": explain,
+                  "截掉的消息数": event.get("dropped_messages"), "已回退次数": event.get("rewinds_used"),
+                  "还能回退几次": event.get("rewinds_left"), "快照提交": event.get("commit"),
+                  "恢复后文件和快照完全一致": "是" if files_match else "否"},
+        level=None if files_match else "WARNING",
+        status=None if files_match else "恢复后文件和快照不完全一致，已提醒 agent 用 git status 检查")
 
 
 def batches(spans: list[dict], limit: int = MAX_REQUEST_BYTES) -> list[list[dict]]:

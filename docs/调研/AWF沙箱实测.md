@@ -92,7 +92,7 @@ SSL_CERT_DIR SSL_CERT_FILE TERM USER XDG_CONFIG_HOME _ https_proxy no_proxy
 - 照 AWF 默认，不用 `--env-all`，需要的变量用 `-e` 明着传：实测宿主机上的变量确实不会漏进去。
 - 调用时用完整路径：`sudo -E "$(command -v awf)"`。
 - 版本、安装步骤固定到完整提交号，镜像用安装步骤给出的带摘要的 `image-tag`（这次就是这样用的）。
-- 白名单加上那 6 个证书变量：它们只是文件路径，不是秘密，留着能保住 AWF 的证书过滤，也避免某些工具在没有它们时连不上。**已采纳（2026-10-30），已加进 `src/repoaegis/sandbox/env.py` 的 `KEEP`。**
+- 白名单加上那 6 个证书变量：它们只是文件路径，不是秘密，留着能保住 AWF 的证书过滤，也避免某些工具在没有它们时连不上。**已采纳（2026-10-30），已加进 `src/repoaegis/command_env.py` 的 `KEEP`。**
 - 换用户这条路先放下；保护主程序靠"里面不放真密钥"。
 
 ## 六、尚未查清的

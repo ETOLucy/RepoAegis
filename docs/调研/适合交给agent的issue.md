@@ -18,7 +18,7 @@
 3. **Devin**：下载 `docs.devin.ai` 的 `llms.txt` 和 `llms-full.txt`（全站文本），读了"When to Use Devin""Good vs. Bad Instructions""Best Practices"三页，在全站文本里搜"confidence"找到 Devin 2.1 的置信度机制；另读了 Cognition 的长文《Coding Agents 101》原网页并核对了两处引文。
 4. **OpenHands**：读了 `docs.openhands.dev` 的"When to Use OpenHands""Prompting Best Practices""Issue Triage and the ready-for-dev Gate""Issue to Pull Request Automation""Software Factory"五页；又去 `OpenHands/OpenHands` 和 `OpenHands/software-agent-sdk` 仓库核对文档里说的"就绪检查"脚本，发现文档和仓库现状不一致（见第 4 节）。
 5. **Google Jules**：读了 `jules.google/docs` 的 Running tasks、Planning、FAQ、Errors 和三篇更新日志。
-6. **SWE-bench Verified**：OpenAI 官网原文对脚本返回 403，改读 Internet Archive 2026-01-01 的存档；从文中链接下载了**标注说明 PDF 原文**和**标注结果数据包**，在 WSL 里用 Python 重新统计了一遍，和文章公布的百分比对上了。
+6. **SWE-bench Verified**：OpenAI 官网原文对脚本返回 403，改读 Internet Archive 2026-01-01 的快照；从文中链接下载了**标注说明 PDF 原文**和**标注结果数据包**，在 WSL 里用 Python 重新统计了一遍，和文章公布的百分比对上了。
 7. **实证研究**：用 arXiv 接口搜"AIDev"，找到约 50 篇基于 AIDev 数据集的论文；下载并读了其中 4 篇与"按任务类型的合并率"直接相关的原文（另 1 篇只看了摘要）。
 
 ---
@@ -145,7 +145,7 @@ C 第 133–142 行：一次只能改一个仓库；一个任务只开一个 PR�
 ## 6. SWE-bench Verified 的人工标注准则（"issue 写清楚没有"的现成打分表）
 
 **来源**
-- 文章：OpenAI《Introducing SWE-bench Verified》（2024-08，`https://openai.com/index/introducing-swe-bench-verified/`，我读的是 Internet Archive 2026-01-01 存档）。
+- 文章：OpenAI《Introducing SWE-bench Verified》（2024-08，`https://openai.com/index/introducing-swe-bench-verified/`，我读的是 Internet Archive 2026-01-01 快照）。
 - **标注说明原文 PDF**：`https://cdn.openai.com/introducing-swe-bench-verified/swe-b-annotation-instructions.pdf`（5 页，以下"第 X 行"指 pdftotext 转出来的行号）。
 - **标注数据**：`https://cdn.openai.com/introducing-swe-bench-verified/swe-bench-annotation-results.zip`，里面有 `ensembled_annotations_public.csv`（1699 条，3 人合并后的结果）和 `samples_with_3_annotations_public.csv`（每个标注员各自的原始标注）。
 
@@ -178,7 +178,7 @@ C 第 133–142 行：一次只能改一个仓库；一个任务只开一个 PR�
 
 **其他（问题 3.3–3.5）**【原意】还有没有别的大问题（0 否 / 1 是，加自由文字说明），以及标注员对自己整份答卷的把握（1–5 分）。
 
-**筛选规则和结果**【原意】（存档文章 "Annotation Criteria" 一节 + 我对数据包的复算）
+**筛选规则和结果**【原意】（快照里的文章 "Annotation Criteria" 一节 + 我对数据包的复算）
 - 每个样本由 3 名标注员各自打分，**取三人中最严重的那个分**（文章说这是有意偏保守）。
 - 1.1 或 2.1 合并后 ≥2 分，或者被标了"其他大问题"的样本，一律剔除。等于说三个人里只要有一个人觉得有问题，就剔掉。
 - 93 名有 Python 经验的开发者标了 1699 个样本。38.3% 被判为 issue 描述不清（≥2），61.1% 被判为测试不合理，合计剔除 68.3%。剩下的 539 条里，优先保留难度高的，再随机凑够 500 条，就是 Verified。

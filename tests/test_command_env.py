@@ -1,6 +1,6 @@
 import unittest
 
-from repoaegis.sandbox.env import FIXED, SuspiciousEnvError, command_env
+from repoaegis.command_env import FIXED, SuspiciousEnvError, command_env
 
 # 模拟 Actions 里主程序的环境：有该留的，也有不该给 agent 的
 SOURCE = {

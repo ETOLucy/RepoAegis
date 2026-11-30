@@ -1,40 +1,17 @@
 import re
 import unittest
 
-from repoaegis import content_check
-from repoaegis.content_check import (NOTICE_AUTHOR, NOTICE_MARKER, Change, Issue, Media, Source, check_content,
-                                     content_hash, find_media, omit_media, version_at)
-from repoaegis.precheck import Response
+from repoaegis.issue_content import Change, Issue, Media, Source, find_media, omit_media, version_at
+from repoaegis.github_api import Response
 
 REPO = "octo/demo"
 LABELED_AT = "2026-10-25T10:00:00Z"
-TITLE, BODY = "parse_date 遇到空字符串时崩溃", "调用 parse_date('') 抛 ValueError"
 MAINTAINER, OUTSIDER = "maint", "stranger"
 
 
 def issue(number, body="", title="标题", author=MAINTAINER, created_at="2026-10-20T08:00:00Z",
           edits=(), renames=(), state="open"):
     return Issue(number, state, title, body, author, created_at, tuple(edits), tuple(renames))
-
-
-class FakeSource:
-    """代替 Source：编号对应事先准备好的 Issue 或 "PullRequest"；提醒留言只给出时间。"""
-
-    repo = REPO
-
-    def __init__(self, issues, allowed=(MAINTAINER,), notices=()):
-        self._issues = issues
-        self._allowed = set(allowed)
-        self._notices = notices
-    def issues(self, numbers):
-        return {number: self._issues.get(number) for number in numbers}
-
-    def is_allowed(self, login):
-        return login in self._allowed
-
-    def notified(self, number, after, until):
-        return any(content_check._time(after) < content_check._time(at) <= content_check._time(until)
-                   for at in self._notices)
 
 
 class VersionAtTest(unittest.TestCase):
@@ -129,105 +106,6 @@ class FindMediaTest(unittest.TestCase):
                          "前 [image omitted] 中 [attached file omitted: out.log] 后\n`![留](u.png)`")
 
 
-class CheckContentTest(unittest.TestCase):
-    def check(self, source):
-        return check_content(source, 8, LABELED_AT)
-
-    def test_clean_issue_starts(self):
-        result = self.check(FakeSource({8: issue(8, BODY, author=OUTSIDER)}))
-        self.assertEqual(result.action, "start")
-        self.assertEqual(result.content["body"], BODY)
-        self.assertIsNone(result.content["version"]["body_changed"])
-
-    def test_edit_by_outsider_stops(self):
-        edits = [("2026-10-24T09:00:00Z", OUTSIDER, BODY), ("2026-10-20T08:00:00Z", MAINTAINER, "原文")]
-        result = self.check(FakeSource({8: issue(8, BODY, edits=edits)}))
-        self.assertEqual((result.action, result.kind), ("stop", "editor"))
-        self.assertIn(OUTSIDER, result.reason)
-
-    def test_title_change_by_outsider_stops(self):
-        renames = [("2026-10-24T09:00:00Z", OUTSIDER, "旧", TITLE)]
-        result = self.check(FakeSource({8: issue(8, BODY, title=TITLE, renames=renames)}))
-        self.assertEqual(result.kind, "editor")
-        self.assertIn("改标题", result.reason)
-
-    def test_edit_by_maintainer_starts(self):
-        edits = [("2026-10-24T09:00:00Z", MAINTAINER, BODY), ("2026-10-20T08:00:00Z", OUTSIDER, "原文")]
-        result = self.check(FakeSource({8: issue(8, BODY, author=OUTSIDER, edits=edits)}))
-        self.assertEqual(result.action, "start")
-        self.assertEqual(result.content["version"]["body_changed"], {"by": MAINTAINER, "at": "2026-10-24T09:00:00Z"})
-
-    def test_edit_after_label_is_ignored(self):
-        edits = [("2026-10-26T09:00:00Z", OUTSIDER, "改过"), ("2026-10-20T08:00:00Z", MAINTAINER, BODY)]
-        result = self.check(FakeSource({8: issue(8, "改过", edits=edits)}))
-        self.assertEqual(result.action, "start")
-        # 交出去的是打标签那一刻的那一版，不是现在的
-        self.assertEqual(result.content["body"], BODY)
-
-    def test_title_at_label_time(self):
-        renames = [("2026-10-26T09:00:00Z", MAINTAINER, TITLE, "打标签后改的标题")]
-        result = self.check(FakeSource({8: issue(8, BODY, title="打标签后改的标题", renames=renames)}))
-        self.assertEqual(result.content["title"], TITLE)
-
-    def test_deleted_root_revision_raises(self):
-        edits = [("2026-10-24T09:00:00Z", MAINTAINER, None), ("2026-10-20T08:00:00Z", MAINTAINER, BODY)]
-        with self.assertRaises(RuntimeError):
-            self.check(FakeSource({8: issue(8, BODY, edits=edits)}))
-
-    def test_relabel_after_notice_starts(self):
-        edits = [("2026-10-24T09:00:00Z", OUTSIDER, BODY), ("2026-10-20T08:00:00Z", MAINTAINER, "原文")]
-        source = FakeSource({8: issue(8, BODY, edits=edits)}, notices=["2026-10-24T09:30:00Z"])
-        result = self.check(source)
-        self.assertEqual(result.action, "start")
-        self.assertTrue(result.content["version"]["accepted_after_notice"])
-
-    def test_notice_before_the_edit_does_not_count(self):
-        edits = [("2026-10-24T09:00:00Z", OUTSIDER, BODY), ("2026-10-20T08:00:00Z", MAINTAINER, "原文")]
-        source = FakeSource({8: issue(8, BODY, edits=edits)}, notices=["2026-10-23T09:30:00Z"])
-        self.assertEqual(self.check(source).kind, "editor")
-
-    def test_deleted_account_counts_as_no_permission(self):
-        edits = [("2026-10-24T09:00:00Z", "", BODY), ("2026-10-20T08:00:00Z", MAINTAINER, "原文")]
-        result = self.check(FakeSource({8: issue(8, BODY, edits=edits)}))
-        self.assertIn("已注销的账号", result.reason)
-
-    def test_image_stops(self):
-        body = BODY + "\n![截图](https://github.com/user-attachments/assets/0f3c2a1b-1234-4c5d-9e8f-abcdef012345)"
-        result = self.check(FakeSource({8: issue(8, body)}))
-        self.assertEqual((result.action, result.kind), ("stop", "media"))
-        self.assertIn("图片 1 处", result.reason)
-
-    def test_image_in_html_comment_is_ignored(self):
-        body = BODY + "\n<!-- 在这里贴截图 ![](https://example.com/a.png) -->"
-        result = self.check(FakeSource({8: issue(8, body)}))
-        self.assertEqual(result.action, "start")
-        self.assertEqual(result.content["body"], BODY + "\n")
-
-class ContentHashTest(unittest.TestCase):
-    """内容指纹：开工前检查拿它和正在跑的运行、暂停存档比。"""
-
-    def content(self, body=BODY, labeled_at=LABELED_AT, title=TITLE):
-        source = FakeSource({8: issue(8, body, title=title)})
-        return check_content(source, 8, labeled_at)
-
-    def test_relabel_with_nothing_changed_has_same_hash(self):
-        # 重新打标签只改了时间，内容没变
-        self.assertEqual(self.content().digest, self.content(labeled_at="2026-10-25T11:00:00Z").digest)
-
-    def test_body_change_changes_hash(self):
-        self.assertNotEqual(self.content().digest, self.content(body=BODY + "，补充一句").digest)
-
-    def test_title_change_changes_hash(self):
-        self.assertNotEqual(self.content().digest, self.content(title="另一个标题").digest)
-
-    def test_stop_has_no_hash(self):
-        source = FakeSource({8: issue(8, "![](https://example.com/a.png)")})
-        self.assertEqual(check_content(source, 8, LABELED_AT).digest, "")
-
-    def test_hash_format(self):
-        self.assertRegex(content_hash({"issue": 8, "title": "", "body": ""}), r"^[0-9a-f]{16}$")
-
-
 class FakeGitHub:
     """代替 GitHub：GraphQL 按查询里出现的关键字返回准备好的数据，GET 按路径返回。"""
 
@@ -297,19 +175,6 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(set(found.values()), {"PullRequest"})
         self.assertEqual(len(found), 45)
         self.assertEqual(asked, [20, 20, 5])
-
-    def test_notified(self):
-        url = f"/repos/{REPO}/issues/8/comments?since=2026-10-24T09%3A00%3A00Z&per_page=100"
-        comments = [
-            {"user": {"login": OUTSIDER}, "body": NOTICE_MARKER, "created_at": "2026-10-24T10:00:00Z"},
-            {"user": {"login": NOTICE_AUTHOR}, "body": "别的留言", "created_at": "2026-10-24T10:00:00Z"},
-            {"user": {"login": NOTICE_AUTHOR}, "body": "提醒" + NOTICE_MARKER, "created_at": "2026-10-26T10:00:00Z"},
-        ]
-        source = Source(FakeGitHub([], {url: Response(200, comments)}), REPO)
-        self.assertFalse(source.notified(8, "2026-10-24T09:00:00Z", LABELED_AT))
-        comments.append({"user": {"login": NOTICE_AUTHOR}, "body": "提醒\n" + NOTICE_MARKER,
-                         "created_at": "2026-10-24T11:00:00Z"})
-        self.assertTrue(source.notified(8, "2026-10-24T09:00:00Z", LABELED_AT))
 
     def test_is_allowed_is_cached(self):
         path = f"/repos/{REPO}/collaborators/{MAINTAINER}/permission"

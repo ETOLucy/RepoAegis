@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from http.server import HTTPServer
 
-from repoaegis.content_check import Issue, version_at
+from repoaegis.issue_content import Issue, version_at
 from repoaegis.issue_service import IssueService, ask_github, check_version, clean, make_handler, read_issue
 
 LABELED_AT = "2026-10-25T10:00:00Z"
@@ -22,7 +22,7 @@ def issue(number, body="", title="标题", author=MAINTAINER, created_at="2026-1
 
 
 class FakeSource:
-    """代替 content_check.Source：编号对应事先准备好的 Issue、"PullRequest"，或要抛的异常。"""
+    """代替 issue_content.Source：编号对应事先准备好的 Issue、"PullRequest"，或要抛的异常。"""
 
     def __init__(self, issues, allowed=(MAINTAINER,)):
         self._issues = issues

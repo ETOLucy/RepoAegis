@@ -177,6 +177,120 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(root["langfuse.observation.level"], "ERROR")
         self.assertEqual(scores[0]["value"], "轨迹中途结束")
 
+    def test_review_is_one_step_and_its_message_joins_the_conversation(self):
+        finding = {"file": "a.py", "problem": "没加测试", "suggestion": "加一个"}
+        review = {"type": "review", "round": 1, "start": "2026-10-30T12:00:04+00:00",
+                  "end": "2026-10-30T12:00:05+00:00",
+                  "messages": [{"role": "system", "content": "You review"}, {"role": "user", "content": "<patch>"}],
+                  "response": {"role": "assistant", "content": "{}"}, "usage": {"prompt_tokens": 300,
+                                                                               "completion_tokens": 20},
+                  "finish_reason": "stop", "retries": 0, "verdict": "revise", "findings": [finding], "error": None,
+                  "patch_truncated": False, "sent_back": True, "message": "A reviewer has read the issue"}
+        failed = {**review, "round": 2, "start": "2026-10-30T12:00:08+00:00", "end": "2026-10-30T12:00:09+00:00",
+                  "verdict": "approve", "findings": [], "error": "回答不合要求：不是合法的 JSON",
+                  "sent_back": False, "message": None}
+        events = [START, call(1, "2026-10-30T12:00:01+00:00", "2026-10-30T12:00:03+00:00", tool="submit"),
+                  tool(1, "2026-10-30T12:00:03+00:00", "2026-10-30T12:00:04+00:00", "Submitted."), review,
+                  call(2, "2026-10-30T12:00:05+00:00", "2026-10-30T12:00:07+00:00", tool="submit"),
+                  tool(2, "2026-10-30T12:00:07+00:00", "2026-10-30T12:00:08+00:00", "Submitted."), failed,
+                  {"type": "run_end", "time": "2026-10-30T12:00:10+00:00", "outcome": "submitted",
+                   "reason": "agent 交卷了", "report": ""}]
+        _, spans, _ = build(events)
+        first, second = [attrs(s) for s in by_name(spans, "review")]
+        self.assertEqual(first["langfuse.observation.type"], "generation")
+        self.assertEqual(json.loads(first["langfuse.observation.input"])["messages"][0]["content"], "You review")
+        self.assertEqual(json.loads(first["langfuse.observation.metadata.结论"]), "要求修改，已打回给 agent 再改")
+        self.assertEqual(json.loads(first["langfuse.observation.metadata.意见"]), [finding])
+        self.assertIn("看不到 agent 的对话过程", json.loads(first["langfuse.observation.metadata.说明"]))
+        self.assertEqual(json.loads(first["langfuse.observation.usage_details"])["input"], 300)
+        self.assertNotIn("langfuse.observation.level", first)
+        self.assertEqual(second["langfuse.observation.level"], "WARNING")
+        self.assertEqual(second["langfuse.observation.status_message"], "审查出错，按通过算：回答不合要求：不是合法的 JSON")
+        # 打回的消息进了下一次调模型的对话
+        later = json.loads(attrs(by_name(spans, "call-model")[1])["langfuse.observation.input"])["messages"]
+        self.assertEqual(later[-1], {"role": "user", "content": "A reviewer has read the issue"})
+        output = json.loads(attrs(by_name(spans, "agent-fix")[0])["langfuse.observation.output"])["content"]
+        self.assertIn("审查 2 次", output)
+        self.assertIn("token 合计 2740", output)  # 两次调模型 1050×2，两次审查 320×2
+
+    def test_rewind_is_one_step_and_the_dropped_part_is_grouped(self):
+        def point(number, step, at, hint):
+            return {"type": "checkpoint", "time": at, "step": step, "number": number, "commit": f"c{number}",
+                    "message_count": 2 + 2 * step, "hint": hint}
+
+        rewind_message = "You rewound to checkpoint 1."
+        rewind_args = '{"checkpoint": 1, "reason": "走错了"}'
+
+        def rewind_event(number, step, at, used, message):
+            return {"type": "rewind", "time": at, "step": step, "checkpoint": number, "checkpoint_step": number,
+                    "reason": "走错了", "commit": f"c{number}", "files_match": True, "dropped_messages": 4,
+                    "rewinds_used": used, "rewinds_left": 3 - used, "message": message}
+
+        events = [START, point(0, 0, "2026-10-30T12:00:00+00:00", None),
+                  call(1, "2026-10-30T12:00:01+00:00", "2026-10-30T12:00:02+00:00"),
+                  tool(1, "2026-10-30T12:00:02+00:00", "2026-10-30T12:00:03+00:00", "wrote"),
+                  point(1, 1, "2026-10-30T12:00:03+00:00", "[checkpoint 1 saved]"),
+                  call(2, "2026-10-30T12:00:04+00:00", "2026-10-30T12:00:05+00:00"),
+                  tool(2, "2026-10-30T12:00:05+00:00", "2026-10-30T12:00:06+00:00", "wrote more"),
+                  point(2, 2, "2026-10-30T12:00:06+00:00", "[checkpoint 2 saved]"),
+                  call(3, "2026-10-30T12:00:07+00:00", "2026-10-30T12:00:08+00:00", tool="rewind", args=rewind_args),
+                  {**tool(3, "2026-10-30T12:00:08+00:00", "2026-10-30T12:00:09+00:00", "Rewound to checkpoint 1.",
+                          args=rewind_args), "name": "rewind",
+                   "details": {"rewound": True, "checkpoint": 1, "rewinds_left": 2}},
+                  rewind_event(1, 3, "2026-10-30T12:00:09+00:00", 1, rewind_message),
+                  call(4, "2026-10-30T12:00:10+00:00", "2026-10-30T12:00:11+00:00"),
+                  rewind_event(0, 4, "2026-10-30T12:00:12+00:00", 2, "You rewound to checkpoint 0."),
+                  call(5, "2026-10-30T12:00:13+00:00", "2026-10-30T12:00:14+00:00"),
+                  {"type": "run_end", "time": "2026-10-30T12:00:15+00:00", "outcome": "no_change",
+                   "reason": "agent 交卷了，没有改动代码", "report": ""}]
+        _, spans, _ = build(events)
+        ids = {s["spanId"]: s for s in spans}
+        root = by_name(spans, "agent-fix")[0]["spanId"]
+        model_calls = by_name(spans, "call-model")
+
+        # 回退点显示成一个个小事件
+        self.assertEqual([json.loads(attrs(s)["langfuse.observation.metadata.快照提交"]) for s in
+                          by_name(spans, "checkpoint")], ["c0", "c1", "c2"])
+        # 提示加进重放的对话：第 2 次调模型看到的工具结果末尾有 [checkpoint 1 saved]
+        second = json.loads(attrs(model_calls[1])["langfuse.observation.input"])["messages"]
+        self.assertEqual(second[-1]["content"], "wrote\n\n[checkpoint 1 saved]")
+        # 回退后的对话：截回到 1 号点，再加回退说明
+        fourth = json.loads(attrs(model_calls[3])["langfuse.observation.input"])["messages"]
+        self.assertEqual(fourth[:-1], second)
+        self.assertEqual(fourth[-1], {"role": "user", "content": rewind_message})
+        # 第二次退回 0 号点：对话只剩开头两条加说明
+        fifth = json.loads(attrs(model_calls[4])["langfuse.observation.input"])["messages"]
+        self.assertEqual([m["role"] for m in fifth], ["system", "user", "user"])
+
+        rewinds = by_name(spans, "rewind")
+        tool_span, first_rewind, second_rewind = rewinds  # agent 的调用（tool）和两次回退（event）
+        self.assertEqual(attrs(tool_span)["langfuse.observation.type"], "tool")
+        self.assertEqual(attrs(first_rewind)["langfuse.observation.output"], rewind_message)
+        self.assertEqual(json.loads(attrs(first_rewind)["langfuse.observation.input"]),
+                         {"退回到第几号点": 1, "理由": "走错了"})
+        self.assertEqual(second_rewind["parentSpanId"], root)
+        self.assertIn("没有恢复", json.loads(attrs(first_rewind)["langfuse.observation.metadata.说明"]))
+
+        # 丢弃的部分：第一次是第 2、3 步；第二次连第一次的丢弃组一起收进去
+        inner, outer = by_name(spans, "discarded")
+        inner_children = [s["name"] for s in spans if s.get("parentSpanId") == inner["spanId"]]
+        self.assertEqual(inner_children, ["call-model", "bash", "checkpoint", "call-model", "rewind"])
+        self.assertIn("第 2–3 步", attrs(inner)["langfuse.observation.output"])
+        self.assertEqual(inner["parentSpanId"], outer["spanId"])
+        self.assertEqual(inner["startTimeUnixNano"], model_calls[1]["startTimeUnixNano"])
+        dropped = attrs(model_calls[1])["langfuse.observation.metadata.已丢弃"]
+        self.assertEqual(json.loads(dropped), "是，第 1 次回退时丢弃（退回第 1 号点）")
+        outer_children = {s["name"] for s in spans if s.get("parentSpanId") == outer["spanId"]}
+        self.assertEqual(outer_children, {"call-model", "bash", "checkpoint", "discarded", "rewind"})
+        self.assertEqual(ids[outer["parentSpanId"]]["name"], "agent-fix")
+        # 第 1 号点之前的、最后一步没被丢弃
+        self.assertEqual(model_calls[0]["parentSpanId"], outer["spanId"])
+        self.assertEqual(first_rewind["parentSpanId"], outer["spanId"])  # 第一次回退本身也在被丢弃的那段里
+        self.assertEqual(model_calls[4]["parentSpanId"], root)
+        self.assertEqual(by_name(spans, "checkpoint")[0]["parentSpanId"], root)
+        output = json.loads(attrs(by_name(spans, "agent-fix")[0])["langfuse.observation.output"])["content"]
+        self.assertIn("回退 2 次", output)
+
     def test_trajectory_without_run_start_is_rejected(self):
         with self.assertRaises(ValueError):
             build(EVENTS[1:])

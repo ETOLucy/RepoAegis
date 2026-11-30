@@ -1,468 +1,330 @@
-"""开工前检查：看这条事件是谁做的，再看 issue 现在的状态，决定停掉谁、要不要开工。
+"""开工前检查：有人给 issue 打上 agent-fix 之后，决定开不开工。
 
-在工作流里用 `python -m repoaegis.precheck` 运行，只用标准库。规则（2026-10-26 定）：
+2026-12-01 重写，照 gh-aw 的 label_command 和 claude-code-action 的做法，依据见 docs/调研/接issue的方式与权限.md。
+在工作流里用 `python -m repoaegis.precheck` 运行，只用标准库。只订阅"打标签"这一种事件，
+每次运行只看触发它的这一条事件，不翻事件记录，不管之前、之后别人做了什么：
 
-- 只有 Write、Maintain、Admin（接口里的 permission 为 admin 或 write）的动作才算数。
-- 他们撤标签、关闭、删除、转移 issue：无条件停掉这个 issue 正在跑的运行。
-- 他们打标签时，如果已有运行在跑：内容一致就让它继续，不一致就停掉重来。
-  内容是内容检查（content_check.py）按打标签的时间整理出来的标题和正文（2026-11-01 起不含引用的 issue）。
-  内容检查没通过就不开工（结论 stop，由收尾步骤留言、撤标签），正在跑的处理的是旧版本，一并停掉。
-- 其他人做这些动作：一律不理会，这次运行安静结束。
-- 停掉该停的之后，再按 issue 现在的状态决定要不要开工：开着、挂着标签、最后打标签的人有权限。
+- 打标签的必须是真人账号，并且在仓库里是 Write、Maintain、Admin（接口里 permission 为 admin 或 write）。
+  不是就安静结束：不留言、不摘标签，原因写进运行摘要。
+- issue 已关闭：同样安静结束。
+- 标题和正文用事件里带的那一版，也就是打标签那一刻的内容，之后再改不影响这次运行。
+  打标签的人替这一版担保，不再查是谁改的。
+- 正文里有图片、视频或上传的文件：不开工，在 issue 里说明。
+- 前面都通过了，调一次模型判断"能不能交给 agent 做"（2026-12-01 加，repoaegis.triage，规则见
+  docs/接收哪些issue.md 第三到五节）。判断不做：不开工，留言写明没通过的地方和要回答的问题，只用校验过的字段拼，
+  不贴模型的原话，垃圾、提问类不引用原文。模型出错或输出不合法：不开工，留言"检查出错"加运行链接。
+  判断做：开工，判断结果存进 content.json 的 triage，以后写 PR 描述时用。
+- 开工和不开工都在 issue 里留一条说明，并摘掉标签。中途撤标签因此不再是信号，要停就在 Actions 页面取消运行；
+  重新打上就是再做一次（检查出错时也就是重试），同一个 issue 的运行由调用文件里的并发组排队。
+- 模型的钥匙从 OPENAI_API_KEY 读（工作流里来自 secret DEEPSEEK_API_KEY）。没配就一开始报错退出，
+  不留言、不摘标签：这是部署没配好，不是 issue 的问题，作业失败最显眼。
 
-暂停与存档（2026-10-27 定，见 docs/暂停存档与监控.md）：
+一次检查走的路：
 
-- 停掉一次运行后，等它完全结束再往下判断，因为它被取消后还要上传暂停存档。
-- 开工时找这个 issue 的暂停存档：内容一致、没过截止时刻的，从最新一份接着做；其余的删掉。
-- 运行的身份 = issue 编号 + 最后一次打上标签的时间。
-
-结论写进 GITHUB_OUTPUT；要开工时写两个文件：快照（这次运行的身份和结论）和整理好的内容，
-由后面的步骤传成运行产物，产物名里带内容指纹，供之后的运行对比。
+  第 1 步  读触发事件。                                     read_event
+  第 2 步  打标签的人是不是有写权限的真人、issue 开着没有。      decide
+  第 3 步  整理内容：清洗，找图片和附件。                      prepare_content
+  第 4 步  调模型判断能不能交给 agent 做。                     decide（repoaegis.triage.judge）
+  第 5 步  在 issue 里留一条说明，摘掉标签。                   respond
+  第 6 步  开工时写快照和内容；结论写进 GITHUB_OUTPUT 和运行摘要。 main
 """
 
+import html
 import json
 import os
 import re
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from repoaegis.checkpoint import PauseCheckpoint, parse_pause_name
+from repoaegis.issue_content import find_media
+from repoaegis.github_api import GitHub, expect_ok, is_allowed
+from repoaegis.model import DeepSeek
+from repoaegis.sanitize import sanitize_body, sanitize_title
+from repoaegis.triage import Triage, TriageError, judge
 
-# 接口返回的基础权限里，Maintain 记作 write，Triage 记作 read
-ALLOWED_PERMISSIONS = {"admin", "write"}
-STOP_ACTIONS = {"unlabeled", "closed", "deleted", "transferred"}
-ACTIVE_RUN_STATUSES = ("in_progress", "queued")
-# 停掉一次运行后，等它完全结束（包括被取消后仍会执行的存档、收尾步骤）最多多久
-WAIT_TIMEOUT_SECONDS = 420
-WAIT_INTERVAL_SECONDS = 5
-
-
-@dataclass(frozen=True)
-class Response:
-    status: int
-    data: object = None
-    next_url: str | None = None
+# 留言里的标记，以后收尾和定时对账靠它认出 RepoAegis 自己的留言
+COMMENT_MARKER = "<!-- repoaegis -->"
 
 
-@dataclass(frozen=True)
-class ActiveRun:
-    run_id: int
-    content_hash: str
-
-
-@dataclass(frozen=True)
-class Labeling:
-    """最后一次打上标签的那条事件：谁、什么时候。运行的身份 = issue 编号 + 这个时间。"""
-
-    actor: str
-    created_at: str
-
-
-@dataclass(frozen=True)
-class Decision:
-    action: str  # start：开工；skip：不开工，安静结束；stop：内容检查没通过，不开工，要留言、撤标签
-    reason: str
-    labeler: str = ""
-    content_hash: str = ""
-    cancelled: tuple[int, ...] = ()
-    labeled_at: str = ""
-    resume: PauseCheckpoint | None = None  # 开工时从这份暂停存档接着做
-    deleted: tuple[int, ...] = ()  # 删掉的过时暂停存档（产物编号）
-    unfinished: tuple[int, ...] = ()  # 停掉后等到超时仍没结束的运行
-    kind: str = ""  # stop 时内容检查给的类别：editor、media
-    content: dict | None = None  # start 时交给 agent 的内容
-
+# ---------------------------------------------------------------------------
+# 第 1 步：读触发事件
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class Event:
-    """触发这次运行的那条事件里，我们用到的几项。"""
+    """触发这次运行的那条"打标签"事件里，我们用到的几项。"""
 
     action: str
+    label: str
     sender: str
-    issue_number: int
-    run_id: int
+    sender_type: str  # User、Bot、Organization
+    number: int
+    state: str  # open、closed
+    is_pull_request: bool
+    title: str
+    body: str
+    updated_at: str  # 事件发生时 issue 的最后更新时间，当作打标签的时间
 
 
-def artifact_name(issue_number: int, digest: str) -> str:
-    return f"repoaegis-issue-{issue_number}-{digest}"
+def read_event(path: str) -> Event:
+    """读 GITHUB_EVENT_PATH 指向的事件文件。正文为空时事件里是 null。"""
+    with open(path, encoding="utf-8") as file:
+        payload = json.load(file)
+    issue = payload["issue"]
+    return Event(
+        action=payload["action"],
+        label=(payload.get("label") or {}).get("name", ""),
+        sender=payload["sender"]["login"],
+        sender_type=payload["sender"].get("type", ""),
+        number=issue["number"],
+        state=issue["state"],
+        is_pull_request="pull_request" in issue,
+        title=issue["title"],
+        body=issue.get("body") or "",
+        updated_at=issue["updated_at"],
+    )
 
 
-def parse_artifact_name(name: str, issue_number: int) -> str | None:
-    prefix = f"repoaegis-issue-{issue_number}-"
-    if name.startswith(prefix) and re.fullmatch(r"[0-9a-f]{16}", name[len(prefix):]):
-        return name[len(prefix):]
-    return None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # issue 被转移时接口返回 301，不跟过去，交给 check 判断
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-class GitHub:
-    """GitHub 接口客户端。服务器出错或网络出错时重试，其他状态码原样返回。"""
-
-    def __init__(self, token: str, api_url: str = "https://api.github.com", retries: int = 3,
-                 graphql_url: str | None = None):
-        self._token = token
-        self._api_url = api_url.rstrip("/")
-        # 工作流里有 GITHUB_GRAPHQL_URL；自建的 GitHub 服务器上它不是 api_url + /graphql
-        self._graphql_url = graphql_url or self._api_url + "/graphql"
-        self._retries = retries
-        self._opener = urllib.request.build_opener(_NoRedirect)
-
-    def get(self, path_or_url: str) -> Response:
-        return self._request("GET", path_or_url)
-
-    def post(self, path: str) -> Response:
-        return self._request("POST", path)
-
-    def delete(self, path: str) -> Response:
-        return self._request("DELETE", path)
-
-    def graphql(self, query: str, variables: dict | None = None) -> Response:
-        """调 GraphQL 接口（只用来查询）。查询本身出错时 HTTP 状态仍是 200，错误在返回内容的 errors 里。"""
-        return self._request("POST", self._graphql_url, {"query": query, "variables": variables or {}})
-
-    def _request(self, method: str, path_or_url: str, payload: dict | None = None) -> Response:
-        url = path_or_url if path_or_url.startswith("http") else self._api_url + path_or_url
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {self._token}",
-            "User-Agent": "RepoAegis",
-        }
-        data = None
-        if payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, method=method, headers=headers)
-        for attempt in range(1, self._retries + 1):
-            try:
-                with self._opener.open(request, timeout=30) as resp:
-                    body = resp.read()
-                    return Response(resp.status, json.loads(body) if body else None,
-                                    _next_link(resp.headers.get("Link")))
-            except urllib.error.HTTPError as error:
-                error.close()
-                if error.code < 500:
-                    return Response(error.code)
-                if attempt == self._retries:
-                    raise
-            except urllib.error.URLError:
-                if attempt == self._retries:
-                    raise
-            time.sleep(2 ** attempt)
-        raise AssertionError("unreachable")
-
-
-def _next_link(header: str | None) -> str | None:
-    # 分页信息在 Link 头里，形如 <https://...&page=2>; rel="next", <...>; rel="last"
-    for part in (header or "").split(","):
-        match = re.search(r'<([^>]+)>;\s*rel="next"', part)
-        if match:
-            return match.group(1)
-    return None
-
-
-def _expect_ok(response: Response, what: str) -> None:
-    if response.status != 200:
-        raise RuntimeError(f"{what}失败：HTTP {response.status}")
-
-
-def _pages(github: GitHub, url: str, what: str):
-    while url:
-        page = github.get(url)
-        _expect_ok(page, what)
-        yield page.data
-        url = page.next_url
-
-
-class Repo:
-    """一个仓库上我们要做的几件事，每件事一个方法。"""
-
-    def __init__(self, github: GitHub, repo: str, sleep=time.sleep,
-                 wait_timeout: int = WAIT_TIMEOUT_SECONDS, wait_interval: int = WAIT_INTERVAL_SECONDS):
-        self._github = github
-        self._repo = repo
-        self._sleep = sleep
-        self._wait_timeout = wait_timeout
-        self._wait_interval = wait_interval
-
-    def issue(self, number: int) -> Response:
-        return self._github.get(f"/repos/{self._repo}/issues/{number}")
-
-    def is_allowed(self, login: str) -> tuple[bool, str]:
-        """这个人在仓库里有没有 Write 以上的权限；返回 (是否允许, 角色名)。"""
-        response = self._github.get(f"/repos/{self._repo}/collaborators/{urllib.parse.quote(login)}/permission")
-        if response.status == 404:
-            return False, "不是协作者"
-        _expect_ok(response, "读取协作者权限")
-        return response.data["permission"] in ALLOWED_PERMISSIONS, response.data["role_name"]
-
-    def last_labeling(self, number: int, label: str) -> Labeling | None:
-        """最后一次给 issue 打上 label 的事件；找不到时返回 None。"""
-        latest = None
-        url = f"/repos/{self._repo}/issues/{number}/events?per_page=100"
-        for events in _pages(self._github, url, "读取 issue 事件"):
-            for event in events:
-                if event["event"] != "labeled" or event["label"]["name"] != label:
-                    continue
-                if latest is None or (event["created_at"], event["id"]) > (latest["created_at"], latest["id"]):
-                    latest = event
-        if latest is None:
-            return None
-        return Labeling((latest.get("actor") or {}).get("login", ""), latest["created_at"])
-
-    def active_runs(self, number: int, exclude_run_id: int) -> list[ActiveRun]:
-        """这个 issue 正在跑的运行：产物名是 repoaegis-issue-编号-哈希 的那些。"""
-        found = []
-        for status in ACTIVE_RUN_STATUSES:
-            url = f"/repos/{self._repo}/actions/runs?event=issues&status={status}&per_page=100"
-            for page in _pages(self._github, url, "读取运行列表"):
-                for run in page["workflow_runs"]:
-                    if run["id"] == exclude_run_id:
-                        continue
-                    for digest in self._run_snapshots(run["id"], number):
-                        found.append(ActiveRun(run["id"], digest))
-        return found
-
-    def _run_snapshots(self, run_id: int, number: int) -> list[str]:
-        url = f"/repos/{self._repo}/actions/runs/{run_id}/artifacts?per_page=100"
-        digests = []
-        for page in _pages(self._github, url, "读取运行产物"):
-            for artifact in page["artifacts"]:
-                digest = parse_artifact_name(artifact["name"], number)
-                if digest and not artifact.get("expired"):
-                    digests.append(digest)
-        return digests
-
-    def cancel(self, run_id: int) -> bool:
-        """停掉一次运行；已经结束的返回 False。"""
-        response = self._github.post(f"/repos/{self._repo}/actions/runs/{run_id}/cancel")
-        if response.status == 202:
-            return True
-        if response.status == 409:
-            return False
-        raise RuntimeError(f"取消运行 {run_id} 失败：HTTP {response.status}")
-
-    def wait_finished(self, run_ids: list[int]) -> list[int]:
-        """等这些运行完全结束；返回等到超时仍没结束的。
-
-        取消只是"通知收到了"：运行还要跑完被取消后仍会执行的步骤（上传暂停存档、收尾），
-        状态才变成 completed。等它结束再往下判断，才能看到它留下的存档。
-        """
-        waiting = list(run_ids)
-        for _ in range(self._wait_timeout // self._wait_interval):
-            waiting = [run_id for run_id in waiting if not self._finished(run_id)]
-            if not waiting:
-                break
-            self._sleep(self._wait_interval)
-        return waiting
-
-    def _finished(self, run_id: int) -> bool:
-        response = self._github.get(f"/repos/{self._repo}/actions/runs/{run_id}")
-        _expect_ok(response, f"读取运行 {run_id}")
-        return response.data["status"] == "completed"
-
-    def pause_checkpoints(self, number: int) -> list[PauseCheckpoint]:
-        """这个 issue 还没被 GitHub 删掉的暂停存档。"""
-        found = []
-        url = f"/repos/{self._repo}/actions/artifacts?per_page=100"
-        for page in _pages(self._github, url, "读取仓库产物"):
-            for artifact in page["artifacts"]:
-                parsed = parse_pause_name(artifact["name"], number)
-                if parsed and not artifact.get("expired"):
-                    digest, deadline = parsed
-                    found.append(PauseCheckpoint(artifact["id"], artifact["workflow_run"]["id"],
-                                                 digest, deadline, artifact["created_at"]))
-        return found
-
-    def delete_artifact(self, artifact_id: int) -> bool:
-        """删除一个产物；已经不在的也算删掉。"""
-        return self._github.delete(f"/repos/{self._repo}/actions/artifacts/{artifact_id}").status in (204, 404)
-
-
-def check(repo: Repo, event: Event, label: str, inspect, now: datetime | None = None) -> Decision:
-    """inspect(打标签的时间) 做内容检查，返回 content_check.Result（有 action、reason、kind、content、digest）。"""
-    number = event.issue_number
-    active = repo.active_runs(number, exclude_run_id=event.run_id)
-
-    # 第一步：这条事件是谁做的。撤标签、关闭、删除、转移，只有有权限的人做的才算叫停
-    stop_order = False
-    if event.action in STOP_ACTIONS:
-        allowed, role = repo.is_allowed(event.sender)
-        if not allowed:
-            return Decision("skip", f"{event.sender}（{role}）{_describe(event.action)}，没有权限，忽略")
-        stop_order = True
-
-    stopped = _stop_all(repo, active) if stop_order else Stopped()
-
-    # 第二步：issue 现在的状态
-    issue = repo.issue(number)
-    if issue.status in (301, 404, 410):
-        # 转移和删除只有有权限的人能做，所以不管这次是什么事件，正在跑的都该停
-        if not stop_order:
-            stopped = _stop_all(repo, active)
-        return stopped.apply(Decision("skip", f"查不到 issue #{number}（已被转移、删除，或不存在）"))
-    _expect_ok(issue, "读取 issue")
-    if "pull_request" in issue.data:
-        return stopped.apply(Decision("skip", f"#{number} 是 PR，不是 issue"))
-    if issue.data["state"] != "open":
-        return stopped.apply(Decision("skip", f"issue #{number} 已关闭"))
-    labels = {item if isinstance(item, str) else item["name"] for item in issue.data["labels"]}
-    if label not in labels:
-        return stopped.apply(Decision("skip", f"issue #{number} 上已没有 {label} 标签"))
-
-    # 第三步：标签是谁、什么时候打的。不用这条事件的 sender：事件可能乱序到达，那个人不一定是打标签的人
-    labeling = repo.last_labeling(number, label)
-    labeler = labeling.actor if labeling else ""
-    allowed, role = repo.is_allowed(labeler) if labeler else (False, "")
-    if not allowed:
-        # 没权限的人打的标签不算数：有运行在跑就让它继续，没有就什么都不做
-        if not labeler:
-            reason = f"找不到给 issue #{number} 打上 {label} 的记录，无法确认触发者"
-        else:
-            reason = f"{labeler}（{role}）打的标签没有权限，忽略"
-        if active and not stop_order:
-            reason += "，已有运行继续"
-        return stopped.apply(Decision("skip", reason, labeler))
-
-    # 第四步：按打标签的时间做内容检查，整理出要交给 agent 的内容。
-    # 先检查再比较：内容是按这次打标签的时间倒推的那一版，不重新读一遍就不知道它变没变
-    reason = f"{labeler}（{role}）打上了 {label}"
-    inspected = inspect(labeling.created_at)
-    if inspected.action != "start":
-        # 最新一次打标签的那一版过不了检查，正在跑的处理的是旧版本，一并停掉
-        if active and not stop_order:
-            stopped = _stop_all(repo, active)
-        return stopped.apply(Decision("stop", f"{reason}，但{inspected.reason}", labeler, kind=inspected.kind,
-                                      labeled_at=labeling.created_at))
-    digest = inspected.digest
-
-    # 第五步：已有运行在跑：内容一致就让它继续，不一致就停掉重来
-    if active and not stop_order:
-        same = [run for run in active if run.content_hash == digest]
-        if same:
-            ids = "、".join(str(run.run_id) for run in same)
-            return Decision("skip", f"运行 {ids} 正在处理相同内容的 issue #{number}，让它继续", labeler)
-        stopped = _stop_all(repo, active)
-
-    # 第六步：开工。有内容一致、没过截止时刻的暂停存档就接着做；内容不一致或过期的删掉
-    resume, stale = _pick_pause_checkpoint(repo.pause_checkpoints(number), digest, now or datetime.now(UTC))
-    deleted = tuple(cp.artifact_id for cp in stale if repo.delete_artifact(cp.artifact_id))
-    if resume:
-        reason += f"，从运行 {resume.run_id} 的暂停存档接着做"
-    return stopped.apply(Decision("start", reason, labeler, digest, content=inspected.content,
-                                  labeled_at=labeling.created_at, resume=resume, deleted=deleted))
-
+# ---------------------------------------------------------------------------
+# 第 2、3、4 步：决定开不开工，整理内容，调模型判断
+# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class Stopped:
-    cancelled: tuple[int, ...] = ()
-    unfinished: tuple[int, ...] = ()
-
-    def apply(self, decision: Decision) -> Decision:
-        return replace(decision, cancelled=self.cancelled, unfinished=self.unfinished)
-
-
-def _stop_all(repo: Repo, active: list[ActiveRun]) -> Stopped:
-    """停掉这些运行，并等它们完全结束（被取消的运行还要上传暂停存档、跑收尾）。"""
-    cancelled = [run_id for run_id in sorted({run.run_id for run in active}) if repo.cancel(run_id)]
-    unfinished = repo.wait_finished(cancelled) if cancelled else []
-    return Stopped(tuple(cancelled), tuple(unfinished))
+class Decision:
+    action: str  # start：开工；skip：安静结束；stop：不开工，在 issue 里说明
+    reason: str  # 写进日志和运行摘要，给维护者看
+    content: dict | None = None  # start 时交给 agent 的内容
+    media: tuple = ()  # stop 时找到的图片和附件（issue_content.Media）
+    stop_kind: str = ""  # stop 的原因：media（图片附件）、rejected（模型判断不做）、check_failed（检查出错）
+    triage: Triage | None = None  # 模型的判断结果，start 和 rejected 时有
 
 
-def _pick_pause_checkpoint(checkpoints: list[PauseCheckpoint], digest: str,
-                           now: datetime) -> tuple[PauseCheckpoint | None, list[PauseCheckpoint]]:
-    """挑出要接着做的那份（内容一致、没过截止时刻、最新的一份），其余都算过时。"""
-    usable = sorted((cp for cp in checkpoints if cp.content_hash == digest and cp.deadline > now),
-                    key=lambda cp: (cp.created_at, cp.artifact_id))
-    resume = usable[-1] if usable else None
-    return resume, [cp for cp in checkpoints if cp is not resume]
+# 调模型判断：收到整理好的内容，返回 Triage，出错抛 TriageError
+Judge = Callable[[dict], Triage]
 
 
-def _describe(action: str) -> str:
-    return {"unlabeled": "撤掉了标签", "closed": "关闭了 issue",
-            "deleted": "删除了 issue", "transferred": "转移了 issue"}[action]
+def decide(github: GitHub, repo: str, event: Event, label: str, judge: Judge) -> Decision:
+    # 工作流条件已经筛过一遍，这里再防一次：调用文件写错时不会因为别的事件开工
+    if event.action != "labeled" or event.label != label:
+        return Decision("skip", f"不是打上 {label} 的事件（{event.action} {event.label}），忽略")
+    if event.is_pull_request:
+        return Decision("skip", f"#{event.number} 是 PR，不是 issue")
+    # 机器人和组织账号一律不算，和 claude-code-action 一样
+    if event.sender_type != "User":
+        return Decision("skip", f"{event.sender} 不是真人账号（{event.sender_type}），忽略")
+    allowed, role = is_allowed(github, repo, event.sender)
+    if not allowed:
+        return Decision("skip", f"{event.sender}（{role}）没有写权限，忽略；标签留着，由有权限的人处理")
+    if event.state != "open":
+        return Decision("skip", f"issue #{event.number} 已关闭，不处理")
+
+    who = f"{event.sender}（{role}）打上了 {label}"
+    content = prepare_content(event)
+    media = find_media(content["body"])
+    if media:
+        return Decision("stop", f"{who}，但正文里有{describe_media(media)}", media=tuple(media), stop_kind="media")
+
+    # 前面都通过了才调模型：被拦下的不花模型的钱
+    try:
+        triage = judge(content)
+    except TriageError as exc:
+        return Decision("stop", f"{who}，但检查出错：{exc}", stop_kind="check_failed")
+    if not triage.accepted:
+        return Decision("stop", f"{who}，但模型判断不做：{describe_triage(triage)}", stop_kind="rejected",
+                        triage=triage)
+    return Decision("start", f"{who}，模型判断可以做：{describe_triage(triage)}",
+                    content={**content, "triage": triage.answer}, triage=triage)
 
 
-def write_snapshot(path: str, event: Event, decision: Decision) -> None:
+def prepare_content(event: Event) -> dict:
+    """清洗后的标题和正文。content.json 就是它，agent 和第一条消息都读这个。"""
+    return {
+        "issue": event.number,
+        "title": sanitize_title(event.title),
+        "body": sanitize_body(event.body),
+        "labeled_by": event.sender,
+        "labeled_at": event.updated_at,
+    }
+
+
+def describe_media(media) -> str:
+    counts = {}
+    for item in media:
+        counts[item.kind] = counts.get(item.kind, 0) + 1
+    names = {"image": "图片", "image_or_video": "图片或视频", "video": "视频", "file": "上传的文件"}
+    return "、".join(f"{names[kind]} {count} 处" for kind, count in counts.items())
+
+
+def describe_triage(triage: Triage) -> str:
+    """给维护者看的一行：没过哪几条和几个关键字段。不含模型写的文字。"""
+    answer = triage.answer
+    rules = "、".join(str(rule) for rule in answer["failed_rules"]) or "无"
+    return (f"没通过的规则 {rules}；类型 {answer['request_type']}，清晰度 {answer['clarity_score']}，"
+            f"验证依据 {answer['verification']}，规模 {answer['size_bucket']} 约 {answer['estimated_lines']} 行，"
+            f"排除类 {answer['exclusion']}；调了 {triage.attempts} 次模型")
+
+
+# ---------------------------------------------------------------------------
+# 第 5 步：留言、摘标签
+#
+# 留言的措辞和语言还没定（docs/checkpoint与监控.md"收尾和留言"），先用英文写最少的话。
+# 模型判断不做时，留言只用校验过的字段拼：没过的规则换成固定的句子，问题列表经 quote_question 处理；
+# 不贴模型的原话，也不引用 issue 原文（docs/接收哪些issue.md 第四节）。
+# ---------------------------------------------------------------------------
+
+START_TEXT = ("RepoAegis is working on this issue, using its title and description as they were "
+              "when `{label}` was added by {sender}. Progress: {run_url}")
+MEDIA_TEXT = ("RepoAegis did not start: the description contains {count} image(s), video(s) or attached file(s), "
+              "which are not supported yet. Describe them in text and add `{label}` again. Details: {run_url}")
+CHECK_FAILED_TEXT = ("RepoAegis did not start: the check before starting failed. "
+                     "Add `{label}` again to retry. Details: {run_url}")
+REJECTED_HEAD = "RepoAegis did not start on this issue:"
+REJECTED_QUESTIONS = "Please answer these in the description:"
+REJECTED_TAIL = "Then add `{label}` again. Details: {run_url}"
+AI_NOTE = "_This check was made by an AI model and can be wrong._"
+
+# 规则 1 没过：按类型换一句固定的话，不引用原文
+REQUEST_TYPE_TEXT = {
+    "question": "it reads as a question; RepoAegis only handles requests to change the repository",
+    "discussion": "it reads as a discussion; RepoAegis only handles requests to change the repository",
+    "spam_or_noise": "it does not contain a request that RepoAegis can act on",
+    "not_this_repo": "it seems to be about another project, not this repository",
+}
+RULE_TEXT = {
+    2: "the description is not clear enough to tell what a correct fix looks like",
+    3: ("there is no way to check the fix: no steps to reproduce with the actual result, "
+        "no expected behavior and no acceptance criteria"),
+    4: "the change looks too large for one run (more than about an hour of work or 100 changed lines)",
+}
+# 规则 5 没过：按排除类换一句
+EXCLUSION_TEXT = {
+    "security": "changes to security, authentication, permissions or personal data are not handled",
+    "refactor": "large refactoring or architecture changes are not handled",
+    "subjective": "subjective design or visual changes are not handled",
+    "major_upgrade": "major upgrades of dependencies or frameworks are not handled",
+    "needs_privileges": ("the task needs changes RepoAegis cannot make: CI workflows, secrets, "
+                         "repository settings or other repositories"),
+}
+
+
+def comment_text(decision: Decision, event: Event, label: str, run_url: str) -> str:
+    if decision.action == "start":
+        text = START_TEXT.format(label=label, sender=event.sender, run_url=run_url)
+    elif decision.stop_kind == "rejected":
+        text = rejected_text(decision.triage, label, run_url)
+    elif decision.stop_kind == "check_failed":
+        text = CHECK_FAILED_TEXT.format(label=label, run_url=run_url)
+    else:
+        text = MEDIA_TEXT.format(label=label, run_url=run_url, count=len(decision.media))
+    return f"{text}\n\n{COMMENT_MARKER}"
+
+
+def rejected_text(triage: Triage, label: str, run_url: str) -> str:
+    answer = triage.answer
+    if answer["request_type"] != "code_change":
+        reasons, questions = [REQUEST_TYPE_TEXT[answer["request_type"]]], []
+    else:
+        reasons = [EXCLUSION_TEXT[answer["exclusion"]] if rule == 5 else RULE_TEXT[rule]
+                   for rule in answer["failed_rules"]]
+        questions = answer["questions"]
+    parts = [REJECTED_HEAD + "\n" + "\n".join(f"- {reason}" for reason in reasons)]
+    if questions:
+        parts.append(REJECTED_QUESTIONS + "\n" + "\n".join(f"- {quote_question(q)}" for q in questions))
+    parts += [REJECTED_TAIL.format(label=label, run_url=run_url), AI_NOTE]
+    return "\n\n".join(parts)
+
+
+def quote_question(text: str) -> str:
+    """模型写的问题贴进留言前处理一下：并成一行；转义 HTML，藏不了注释和标签；
+    @某人 包进反引号，不会通知到人（照 gh-aw）；图片语法拆掉，不会在留言里显示外部图片。"""
+    text = " ".join(text.split())
+    text = html.escape(text, quote=False)
+    text = re.sub(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9._-]+)?)", r"`@\1`", text)
+    return text.replace("![", "!\\[")
+
+
+def respond(github: GitHub, repo: str, event: Event, decision: Decision, label: str, run_url: str) -> int | None:
+    """开工或不开工都留一条说明并摘掉标签，返回留言的编号；安静结束时什么都不做。
+
+    先留言再摘标签：留言失败时标签还在，维护者看得出这次没处理。标签已经不在（404）算摘过了。
+    """
+    if decision.action == "skip":
+        return None
+    created = github.post(f"/repos/{repo}/issues/{event.number}/comments",
+                          {"body": comment_text(decision, event, label, run_url)})
+    expect_ok(created, "在 issue 里留言", ok=(201,))
+    removed = github.delete(f"/repos/{repo}/issues/{event.number}/labels/{urllib.parse.quote(label, safe='')}")
+    expect_ok(removed, "摘掉标签", ok=(200, 404))
+    return created.data["id"]
+
+
+# ---------------------------------------------------------------------------
+# 第 6 步：写结果
+# ---------------------------------------------------------------------------
+
+def write_snapshot(path: str, event: Event, run_id: str, comment_id: int | None) -> None:
     snapshot = {
-        "issue": event.issue_number,
-        "content_hash": decision.content_hash,
-        "labeler": decision.labeler,
-        "labeled_at": decision.labeled_at,
-        "resume_run_id": decision.resume.run_id if decision.resume else None,
-        "resume_artifact_id": decision.resume.artifact_id if decision.resume else None,
-        "event_action": event.action,
-        "run_id": event.run_id,
+        "issue": event.number,
+        "labeler": event.sender,
+        "labeled_at": event.updated_at,
+        "run_id": run_id,
+        "comment_id": comment_id,
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     with open(path, "w", encoding="utf-8") as out:
         json.dump(snapshot, out, ensure_ascii=False, indent=2)
 
 
-def write_content(path: str, decision: Decision) -> None:
+def write_content(path: str, content: dict) -> None:
     with open(path, "w", encoding="utf-8") as out:
-        json.dump(decision.content, out, ensure_ascii=False, indent=2)
+        json.dump(content, out, ensure_ascii=False, indent=2)
 
 
-def write_outputs(path: str, decision: Decision, event: Event) -> None:
+def write_outputs(path: str, decision: Decision, event: Event, comment_id: int | None) -> None:
     # GITHUB_OUTPUT 每行一个 名字=值，值里不能有换行
     values = (
         ("action", decision.action),
         ("reason", decision.reason),
-        ("kind", decision.kind),
-        ("labeler", decision.labeler),
-        ("content_hash", decision.content_hash),
-        ("artifact_name", artifact_name(event.issue_number, decision.content_hash) if decision.action == "start" else ""),
-        ("cancelled", " ".join(str(run_id) for run_id in decision.cancelled)),
-        ("labeled_at", decision.labeled_at),
-        ("resume_run_id", str(decision.resume.run_id) if decision.resume else ""),
-        ("resume_artifact_id", str(decision.resume.artifact_id) if decision.resume else ""),
+        ("labeler", event.sender),
+        ("labeled_at", event.updated_at),
+        ("comment_id", str(comment_id or "")),
     )
     with open(path, "a", encoding="utf-8") as out:
         for name, value in values:
             out.write(f"{name}={value.replace(chr(10), ' ')}\n")
 
 
-def event_from_env(env=os.environ) -> Event:
-    return Event(
-        action=env["EVENT_ACTION"],
-        sender=env["SENDER"],
-        issue_number=int(env["ISSUE_NUMBER"]),
-        run_id=int(env["GITHUB_RUN_ID"]),
-    )
+def write_summary(path: str | None, decision: Decision) -> None:
+    # 运行摘要显示在 Actions 运行页面上；安静结束的原因只在这里和日志里
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"### RepoAegis 开工前检查：{decision.action}\n\n{decision.reason}\n")
 
 
 def main() -> None:
-    # 内容检查要用这里的接口客户端，放在函数里引用，两个模块才不会在加载时互相引用
-    from repoaegis.content_check import Source, check_content
+    env = os.environ
+    repo = env["GITHUB_REPOSITORY"]
+    label = env["LABEL"]
+    run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{repo}/actions/runs/{env['GITHUB_RUN_ID']}"
+    github = GitHub(env["GITHUB_TOKEN"], env.get("GITHUB_API_URL", "https://api.github.com"))
+    # 没配模型的钥匙就一开始报错退出：不留言、不摘标签，作业失败，在运行页面上显眼
+    try:
+        model = DeepSeek.from_env()
+    except ValueError as exc:
+        print(f"::error::{exc}：调用方工作流要在 secrets 里传 DEEPSEEK_API_KEY", flush=True)
+        raise SystemExit(1) from None
 
-    github = GitHub(os.environ["GITHUB_TOKEN"], os.environ.get("GITHUB_API_URL", "https://api.github.com"),
-                    graphql_url=os.environ.get("GITHUB_GRAPHQL_URL"))
-    repo = Repo(github, os.environ["GITHUB_REPOSITORY"])
-    source = Source(github, os.environ["GITHUB_REPOSITORY"])
-    event = event_from_env()
-    decision = check(repo, event, os.environ["LABEL"],
-                     lambda labeled_at: check_content(source, event.issue_number, labeled_at))
-    if decision.cancelled:
-        print("已停掉运行：" + "、".join(str(run_id) for run_id in decision.cancelled))
-    if decision.unfinished:
-        # 等到超时仍没结束：它的暂停存档可能还没传上来，这次就找不到，只能从头做
-        print("::warning::这些运行停掉后等到超时仍没结束：" + "、".join(str(run_id) for run_id in decision.unfinished))
-    if decision.deleted:
-        print("已删掉过时的暂停存档：" + "、".join(str(artifact_id) for artifact_id in decision.deleted))
-    print(f"{decision.action}: {decision.reason}")
+    event = read_event(env["GITHUB_EVENT_PATH"])
+    decision = decide(github, repo, event, label, lambda content: judge(model, content))
+    print(f"{decision.action}: {decision.reason}", flush=True)
+    comment_id = respond(github, repo, event, decision, label, run_url)
     if decision.action == "start":
-        write_snapshot(os.environ["SNAPSHOT_PATH"], event, decision)
-        write_content(os.environ["CONTENT_PATH"], decision)
-    write_outputs(os.environ["GITHUB_OUTPUT"], decision, event)
+        write_snapshot(env["SNAPSHOT_PATH"], event, env["GITHUB_RUN_ID"], comment_id)
+        write_content(env["CONTENT_PATH"], decision.content)
+    write_outputs(env["GITHUB_OUTPUT"], decision, event, comment_id)
+    write_summary(env.get("GITHUB_STEP_SUMMARY"), decision)
 
 
 if __name__ == "__main__":

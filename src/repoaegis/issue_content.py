@@ -1,36 +1,25 @@
-"""开工前的内容检查：打标签那一刻的版本是谁改的、正文里有没有图片和附件。
+"""issue 内容的几样检查：某一刻的版本、是谁改的，正文里有没有图片和附件。只用标准库。
 
-开工前检查确认打标签的人有权限之后调用 check_content，只用标准库。整理出的内容（标题、正文）算一个指纹，
-开工前检查拿它和正在跑的运行、暂停存档比。规则见 docs/agent读到的内容.md（2026-10-26、2026-10-28 定）：
+两处在用（2026-12-01 起）：
 
-- 打标签之前最后一次改标题、最后一次改正文的人，有一个没有写权限（Write、Maintain、Admin），就不开工。
-  只发过、没改过不算修改：issue 是谁发的不管，打标签的人已经替这一版担保。
-  程序提醒过之后维护者重新打标签，表示认可这一版：提醒留言在那次修改之后、本次打标签之前，就开工。
-- 正文里有图片、视频或上传的文件，就不开工。
+- 开工前检查（repoaegis.precheck）用 find_media：被打标签的 issue 正文里有图片、视频或上传的文件，就不开工。
+  被打标签的 issue 用事件里带的那一版，有打标签的人担保，不再倒推版本、不查修改人。
+- 读 issue 服务（repoaegis.issue_service）用 Source、version_at、omit_media：agent 运行中读别的 issue 时，
+  按打标签那一刻还原版本，最后写或改的人没有写权限就不给看，图片和附件换成一句说明。这些 issue 没人担保，
+  所以比被打标签的 issue 严（规则见 docs/开工前检查.md 第十一节）。
 
 图片只认代码以外的文字（代码块、行内代码里的不算），而且是在清洗过的正文上找（HTML 注释已删）。
-被打标签的 issue 也用修改记录倒推出的那一版，不用触发事件里带的：事件可能早于最后一次打标签，
-内容和时间就会对不上。通过时把清洗后的标题、正文交给后面的步骤；不通过时写明原因，由收尾步骤留言、撤标签。
-
-正文引用的其他 issue 开工前不读：agent 运行中想读哪篇，用 read_issue_ref 托读 issue 服务
-（repoaegis.issue_service）当场读，那边用这里的 version_at、omit_media 和 Source（2026-11-01 定）。
 """
 
-import hashlib
-import json
 import os
 import re
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 
-from repoaegis.precheck import GitHub, Repo, _expect_ok
-from repoaegis.sanitize import apply_to_non_code_regions, sanitize_body, sanitize_title
+from repoaegis.github_api import GitHub, expect_ok, is_allowed
+from repoaegis.sanitize import apply_to_non_code_regions
 
-# 程序发"修改人没有权限"提醒时用的账号和留言里的标记。只认这个账号发的，别人把标记抄进评论不算。
-# 账号取决于收尾步骤用什么身份发留言（GITHUB_TOKEN 是这个账号；改用 GitHub App 时要跟着改）
-NOTICE_AUTHOR = "github-actions[bot]"
-NOTICE_MARKER = "<!-- repoaegis:editor-notice -->"
 # 一次 GraphQL 查询里最多查几个编号
 BATCH = 20
 
@@ -149,7 +138,6 @@ _PLACEHOLDER = {
     "image_or_video": "[image or video omitted]",
     "file": "[attached file omitted: {name}]",
 }
-_KIND_NAME = {"image": "图片", "video": "视频", "image_or_video": "图片或视频", "file": "上传的文件"}
 
 
 @dataclass(frozen=True)
@@ -242,19 +230,6 @@ def omit_media(body: str) -> str:
     return apply_to_non_code_regions(body, replace)
 
 
-def _describe_media(media: list[Media]) -> str:
-    parts = []
-    for kind in ("image", "image_or_video", "video", "file"):
-        items = [item for item in media if item.kind == kind]
-        if not items:
-            continue
-        text = f"{_KIND_NAME[kind]} {len(items)} 处"
-        if kind == "file":
-            text += "（" + "、".join(item.name for item in items) + "）"
-        parts.append(text)
-    return "、".join(parts)
-
-
 # ---------------------------------------------------------------------------
 # 向 GitHub 查
 # ---------------------------------------------------------------------------
@@ -278,13 +253,12 @@ def _login(account: dict | None) -> str:
 
 
 class Source:
-    """内容检查要向 GitHub 查的几件事，每件事一个方法。"""
+    """读 issue 服务要向 GitHub 查的几件事，每件事一个方法。"""
 
     def __init__(self, github: GitHub, repo: str):
         self.repo = repo
         self._github = github
         self._owner, self._name = repo.split("/", 1)
-        self._repo = Repo(github, repo)
         self._allowed = {}
 
     def issues(self, numbers: list[int]) -> dict[int, Issue | str | None]:
@@ -296,21 +270,8 @@ class Source:
         if not login:
             return False
         if login not in self._allowed:
-            self._allowed[login] = self._repo.is_allowed(login)[0]
+            self._allowed[login] = is_allowed(self._github, self.repo, login)[0]
         return self._allowed[login]
-
-    def notified(self, number: int, after: str, until: str) -> bool:
-        """after 之后、until 之前（含）有没有程序发过"修改人没有权限"的提醒。"""
-        url = f"/repos/{self.repo}/issues/{number}/comments?since={urllib.parse.quote(after)}&per_page=100"
-        while url:
-            page = self._github.get(url)
-            _expect_ok(page, "读取 issue 评论")
-            for comment in page.data:
-                if (_login(comment.get("user")) == NOTICE_AUTHOR and NOTICE_MARKER in (comment.get("body") or "")
-                        and _time(after) < _time(comment["created_at"]) <= _time(until)):
-                    return True
-            url = page.next_url
-        return False
 
     def _batch(self, numbers: list[int], fields: str) -> dict[int, Issue | str | None]:
         found = {}
@@ -351,89 +312,9 @@ class Source:
 
     def _query(self, query: str, **variables) -> dict:
         response = self._github.graphql(query, {"owner": self._owner, "name": self._name, **variables})
-        _expect_ok(response, "GraphQL 查询")
+        expect_ok(response, "GraphQL 查询")
         # 编号不存在（或是讨论区帖子）时，那一项为 null，另报一条 NOT_FOUND，不算出错
         errors = [error for error in response.data.get("errors") or [] if error.get("type") != "NOT_FOUND"]
         if errors or not response.data.get("data"):
             raise RuntimeError(f"GraphQL 查询出错：{errors or response.data}")
         return response.data["data"]
-
-
-# ---------------------------------------------------------------------------
-# 检查
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class Result:
-    action: str  # start：开工；stop：不开工，由收尾步骤留言、撤标签
-    reason: str
-    kind: str = ""  # 不开工时是哪一类：editor（修改人没有权限）、media（图片或附件）
-    content: dict | None = None  # 开工时交给后面步骤的内容
-
-    @property
-    def digest(self) -> str:
-        return content_hash(self.content) if self.content is not None else ""
-
-
-def content_hash(content: dict) -> str:
-    """内容的指纹：编号、标题、正文。
-
-    version 里是打标签的时间这类记录，不算：不然每次重新打标签，指纹都不一样。
-    """
-    seen = {key: value for key, value in content.items() if key != "version"}
-    text = json.dumps(seen, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def _who(login: str) -> str:
-    return login or "已注销的账号"
-
-
-def _change(change: Change | None) -> dict | None:
-    return {"by": change.login, "at": change.at} if change else None
-
-
-def check_content(source: Source, number: int, labeled_at: str) -> Result:
-    """number 是被打标签的 issue，labeled_at 是最后一次打标签的时间。"""
-    # 第一步：打标签那一刻的版本，最后是谁改的
-    root = source.issues([number])[number]
-    if not isinstance(root, Issue):
-        raise RuntimeError(f"查不到 issue #{number}")
-    version = version_at(root, labeled_at)
-    if version is None:
-        raise RuntimeError(f"issue #{number} 的创建时间晚于打标签时间 {labeled_at}")
-    if version.body is None:
-        raise RuntimeError(f"issue #{number} 打标签那一刻的正文已从修改记录里删掉，读不到")
-    changes = [("改标题", version.title_change), ("改正文", version.body_change)]
-    denied = [(what, change) for what, change in changes if change and not source.is_allowed(change.login)]
-    accepted = False
-    if denied:
-        latest = max((change for _, change in denied), key=lambda change: _time(change.at))
-        if not source.notified(number, latest.at, labeled_at):
-            who = "；".join(f"{what}：{_who(change.login)}，{change.at}" for what, change in denied)
-            return Result("stop", f"打标签之前最后一次修改是没有写权限的人做的（{who}），"
-                                  f"请维护者看过最新版后重新打标签", "editor")
-        accepted = True
-
-    # 第二步：图片和附件
-    clean_title, clean_body = sanitize_title(version.title), sanitize_body(version.body)
-    media = find_media(clean_body)
-    if media:
-        return Result("stop", f"正文里有{_describe_media(media)}，暂不处理带图片或附件的 issue", "media")
-
-    content = {
-        "issue": number,
-        "title": clean_title,
-        "body": clean_body,
-        "version": {
-            "labeled_at": labeled_at,
-            "title_changed": _change(version.title_change),
-            "body_changed": _change(version.body_change),
-            # 修改人没有写权限，但程序提醒之后维护者重新打了标签
-            "accepted_after_notice": accepted,
-        },
-    }
-    reason = "内容检查通过"
-    if accepted:
-        reason += "；修改人没有写权限，提醒后维护者重新打了标签"
-    return Result("start", reason, content=content)

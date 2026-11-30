@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 
-from repoaegis.sandbox.env import command_env
+from repoaegis.command_env import command_env
 from repoaegis.tools import Tool, ToolResult
 
 MAX_TITLE_CHARS = 100

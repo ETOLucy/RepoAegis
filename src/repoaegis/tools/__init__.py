@@ -1,6 +1,7 @@
 """agent 手里的工具。
 
-一共四个（2026-10-25 定）：bash、str_replace_editor、read_issue_ref、submit。不设停止工具（2026-10-27 定）：
+一共五个：bash、str_replace_editor、read_issue_ref、submit（2026-10-25 定），
+rewind（2026-12-01 加，退回运行中的回退点，见 repoaegis.tools.rewind）。不设停止工具（2026-10-27 定）：
 agent 做不了时不改代码直接交卷，在汇报里写明为什么没改，外层程序看到补丁为空就只留言、不开 PR。
 
 每个工具对主循环只交出三样东西：名字、发给模型看的参数说明（JSON Schema）、

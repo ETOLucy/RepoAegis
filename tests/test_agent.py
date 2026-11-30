@@ -8,6 +8,7 @@ import unittest
 
 from repoaegis.agent import main
 from repoaegis.loop import ModelReply
+from repoaegis.memory import DISTILL_SYSTEM
 
 USAGE = {"prompt_tokens": 100, "completion_tokens": 10}
 REPORT = {"title": "Fix greeting", "summary": "s", "testing": "t", "assumptions": "", "skipped_requests": ""}
@@ -17,18 +18,37 @@ def call(name, arguments, call_id):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
+FINDING = {"file": "hello.txt", "problem": "Say it louder.", "suggestion": "Write HI."}
+APPROVE = json.dumps({"verdict": "approve", "findings": []})
+REVISE = json.dumps({"verdict": "revise", "findings": [FINDING]})
+
+
 class FakeModel:
-    """按脚本依次回复，每次回复调用一个工具。记下每次收到的对话。"""
+    """按脚本依次回复，每次回复调用一个工具；不给工具的调用是审查，按 reviews 依次回答，没写就是通过。
+    运行结束后提炼记忆的那次调用也不给工具，认它的系统提示，回答"没有建议"。
+
+    记下 agent 每次收到的对话（seen）、审查者每次收到的对话（reviewed）和提炼记忆的对话（distilled）。
+    """
     model = "fake-model"
 
-    def __init__(self, *calls):
+    def __init__(self, *calls, reviews=()):
         self.calls = list(calls)
+        self.reviews = list(reviews)
         self.seen = []
+        self.reviewed = []
+        self.distilled = []
 
     def parameters(self):
         return {"reasoning_effort": "high"}
 
     def __call__(self, messages, specs, seconds_left):
+        if not specs and messages and messages[0].get("content") == DISTILL_SYSTEM:
+            self.distilled.append(list(messages))
+            return ModelReply({"role": "assistant", "content": json.dumps({"operations": []})}, USAGE, "stop")
+        if not specs:
+            self.reviewed.append(list(messages))
+            content = self.reviews.pop(0) if self.reviews else APPROVE
+            return ModelReply({"role": "assistant", "content": content}, USAGE, "stop")
         self.seen.append(list(messages))
         name, arguments = self.calls.pop(0)
         message = {"role": "assistant", "content": "", "tool_calls": [call(name, arguments, f"call-{len(self.seen)}")]}
@@ -52,7 +72,7 @@ class AgentTest(unittest.TestCase):
         snapshot = os.path.join(root, "snapshot.json")
         self.write_json(content, {"issue": 8, "title": "Greeting is wrong", "body": "Say hi."})
         self.write_json(snapshot, {"issue": 8, "labeler": "octocat", "labeled_at": "2026-11-03T10:00:00Z",
-                                   "resume_run_id": None})
+                                   "run_id": "42", "comment_id": 555})
         self.output = os.path.join(root, "output")
         self.env = {"CONTENT_PATH": content, "SNAPSHOT_PATH": snapshot, "OUTPUT_DIR": self.output,
                     "ISSUE_SERVICE_URL": "http://127.0.0.1:9", "GITHUB_REPOSITORY": "octo/demo",
@@ -99,7 +119,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((start["labeled_by"], start["base_commit"], start["version"]), ("octocat", self.head, "abc1234"))
         self.assertEqual(start["model"], "fake-model")
         self.assertEqual([tool["function"]["name"] for tool in start["tools"]],
-                         ["bash", "str_replace_editor", "read_issue_ref", "submit"])
+                         ["bash", "str_replace_editor", "read_issue_ref", "submit", "rewind"])
         self.assertEqual([message["role"] for message in start["messages"]], ["system", "user"])
         self.assertEqual(self.events()[-1]["outcome"], "no_change")
 
@@ -107,6 +127,85 @@ class AgentTest(unittest.TestCase):
         model = FakeModel(("submit", REPORT), ("submit", REPORT))
         self.run_main(model)
         self.assertIn("Greeting is wrong", model.seen[0][1]["content"])
+
+    def read_output(self, name):
+        with open(os.path.join(self.output, name), encoding="utf-8") as file:
+            return json.load(file) if name.endswith(".json") else file.read()
+
+    def test_memory_is_proposed_after_the_run(self):
+        model = FakeModel(("bash", {"command": "echo hi > hello.txt"}), ("submit", REPORT), ("submit", REPORT))
+        code, _ = self.run_main(model)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(model.distilled), 1)
+        self.assertIn("echo hi > hello.txt", json.dumps(model.distilled[0], ensure_ascii=False))
+        self.assertTrue(os.path.exists(os.path.join(self.output, "memory_ops.json")))
+        self.assertEqual(self.events()[-1]["outcome"], "submitted")  # 提炼不改这次运行的结局
+
+    def test_review_sees_only_issue_and_patch(self):
+        model = FakeModel(("bash", {"command": "echo hi > hello.txt"}), ("submit", REPORT), ("submit", REPORT))
+        self.run_main(model)
+        self.assertEqual(len(model.reviewed), 1)
+        prompt = json.dumps(model.reviewed[0], ensure_ascii=False)
+        self.assertIn("Greeting is wrong", prompt)
+        self.assertIn("+hi", prompt)
+        self.assertNotIn("echo hi > hello.txt", prompt)  # agent 的对话过程看不到
+        self.assertNotIn("Fix greeting", prompt)  # agent 的汇报也看不到
+        review = self.read_output("review.json")
+        self.assertEqual((review["reviewed"], review["verdict"], review["round"]), (True, "approve", 1))
+        events = self.events()
+        self.assertEqual([e["type"] for e in events[-3:]], ["tool_call", "review", "run_end"])
+        self.assertEqual(events[-1]["outcome"], "submitted")
+
+    def test_sent_back_once_then_resubmitted(self):
+        model = FakeModel(("bash", {"command": "echo hi > hello.txt"}), ("submit", REPORT), ("submit", REPORT),
+                          ("bash", {"command": "echo HI > hello.txt"}), ("submit", REPORT), ("submit", REPORT),
+                          reviews=(REVISE, REVISE))
+        self.run_main(model)
+        sent_back = model.seen[3][-1]
+        self.assertEqual(sent_back["role"], "user")
+        self.assertIn("A reviewer has read the issue", sent_back["content"])
+        self.assertIn("Say it louder.", sent_back["content"])
+        self.assertIn("+HI", self.read_output("patch.diff"))
+        self.assertEqual(len(model.reviewed), 2)
+        review = self.read_output("review.json")
+        self.assertEqual((review["round"], review["verdict"], review["sent_back"]), (2, "revise", False))
+        self.assertEqual(review["earlier"][0]["sent_back"], True)
+        events = self.events()
+        self.assertEqual(events[-1]["outcome"], "submitted")
+        self.assertEqual([e["type"] for e in events].count("run_end"), 1)
+
+    def test_sent_back_without_new_changes_submits_in_one_call(self):
+        # 不同意审查意见、一个文件都不改：带上新汇报调用一次 submit 就交上
+        report = {**REPORT, "summary": "I disagree: the issue asks for hi."}
+        model = FakeModel(("bash", {"command": "echo hi > hello.txt"}), ("submit", REPORT), ("submit", REPORT),
+                          ("submit", report), reviews=(REVISE,))
+        self.run_main(model)
+        self.assertEqual(self.events()[-1]["outcome"], "submitted")
+        self.assertEqual(self.read_output("report.json")["summary"], report["summary"])
+        self.assertEqual(len(model.reviewed), 2)
+
+    def test_rewind_to_start_then_submit_nothing(self):
+        model = FakeModel(("bash", {"command": "echo bye > hello.txt && echo new > new.txt"}),
+                          ("rewind", {"checkpoint": 0, "reason": "wrong file"}),
+                          ("submit", REPORT), ("submit", REPORT))
+        self.run_main(model)
+        self.assertEqual(model.seen[0][1]["content"], model.seen[2][1]["content"])
+        self.assertEqual(len(model.seen[2]), 3)  # 截回开头两条，加一条回退说明
+        self.assertIn("You rewound to checkpoint 0.", model.seen[2][-1]["content"])
+        self.assertIn("[checkpoint 1 saved]", model.seen[1][-1]["content"])
+        with open(os.path.join(self.repo, "hello.txt"), encoding="utf-8") as file:
+            self.assertEqual(file.read(), "hello\n")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "new.txt")))
+        events = self.events()
+        self.assertEqual([e["checkpoint"] for e in events if e["type"] == "rewind"], [0])
+        self.assertEqual(events[-1]["outcome"], "no_change")
+
+    def test_no_change_is_not_reviewed(self):
+        model = FakeModel(("submit", REPORT), ("submit", REPORT))
+        self.run_main(model)
+        self.assertEqual(model.reviewed, [])
+        self.assertFalse(self.read_output("review.json")["reviewed"])
+        self.assertNotIn("review", [e["type"] for e in self.events()])
 
     def test_missing_input_exits_1_without_trajectory(self):
         env = dict(self.env)
@@ -129,13 +228,6 @@ class AgentTest(unittest.TestCase):
         code, _ = self.run_main(FakeModel())  # 脚本是空的，第一次调用就抛异常
         self.assertEqual(code, 0)
         self.assertEqual(self.events()[-1]["outcome"], "error")
-
-    def test_resume_checkpoint_is_warned(self):
-        self.write_json(self.env["SNAPSHOT_PATH"], {"issue": 8, "labeler": "octocat",
-                                                   "labeled_at": "2026-11-03T10:00:00Z", "resume_run_id": 7})
-        code, out = self.run_main(FakeModel(("submit", REPORT), ("submit", REPORT)))
-        self.assertEqual(code, 0)
-        self.assertIn("::warning::有运行 7 留下的暂停 checkpoint", out)
 
 
 if __name__ == "__main__":

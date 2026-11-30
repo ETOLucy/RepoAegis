@@ -3,24 +3,33 @@ name: RepoAegis
 
 on:
   issues:
-    # 只订阅这五种动作；新建、编辑、指派等不会产生运行
-    types: [labeled, unlabeled, closed, deleted, transferred]
+    # 只订阅打标签；新建、编辑、撤标签、关闭等都不会产生运行。
+    # 有写权限的人给 issue 打上 agent-fix 就处理一次，开工时 RepoAegis 会摘掉标签；要停就在 Actions 页面取消运行。
+    types: [labeled]
 
 # 顶层不给任何权限，只给下面这个作业；RepoAegis 里的每个作业再从中各取所需
 permissions: {}
 
 jobs:
   repoaegis:
+    # 只有打上 agent-fix 才进下面的并发组，别的标签不用排队
+    if: github.event.label.name == 'agent-fix'
+    # 同一个 issue 的运行排队，一个跑完再跑下一个，互相不取消
+    concurrency:
+      group: agent-fix-issue-${{ github.event.issue.number }}
+      queue: max
     permissions:
-      issues: write    # 留言、撤标签
+      issues: write    # 留言、摘标签
       contents: read   # 克隆本仓库
-      actions: write   # 有权限的人撤标签或改内容重打时，停掉正在跑的处理
       pull-requests: read  # agent 运行中按编号读 issue，编号是 PR 时查得出它是 PR
     uses: ETOLucy/RepoAegis/.github/workflows/agent-fix.yml@main
-    # 可选：在 Langfuse 网页上回看每次运行的完整过程。不用就删掉下面这几行。
+    # 可选：在 Langfuse 网页上回看每次运行的完整过程。不用就删掉 with: 这两行和 secrets: 里两个 LANGFUSE_ 开头的。
     # 先在仓库的 Settings → Secrets and variables → Actions 里加两个 secret 和一个变量。
     with:
       langfuse_base_url: ${{ vars.LANGFUSE_BASE_URL }}
     secrets:
+      # 必填：DeepSeek 的钥匙，开工前检查用它判断 issue 能不能交给 agent 做。
+      # 同样在 Settings → Secrets and variables → Actions 里加，名字就叫 DEEPSEEK_API_KEY
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
       LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
       LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}

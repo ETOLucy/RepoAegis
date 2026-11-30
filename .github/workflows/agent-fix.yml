@@ -12,6 +12,11 @@ on:
         default: ""
     # 调用方的 secrets 不会自动传进来，要在调用方的 secrets: 里逐个写明
     secrets:
+      # 必填：开工前检查用它调 DeepSeek，判断 issue 能不能交给 agent 做（repoaegis.triage）。
+      # 调用方没传，整个工作流启动时就报错；传了但值是空的（调用方仓库没建这个 secret），
+      # 检查那一步一开始就报错退出，不留言、不摘标签
+      DEEPSEEK_API_KEY:
+        required: true
       LANGFUSE_PUBLIC_KEY:
         required: false
       LANGFUSE_SECRET_KEY:
@@ -19,39 +24,24 @@ on:
 
 jobs:
   precheck:
-    # github.event 是用户仓库里那条 issue 事件。
-    # 必须是 issue 而不是 PR，并且满足其一：
-    # ① 打上或撤掉的正是 agent-fix
-    # ② 被关闭、删除或转移的 issue 身上挂着 agent-fix
+    # github.event 是用户仓库里那条 issue 事件：给 issue（不是 PR）打上了 agent-fix。
+    # 只看这一条事件，不管之前、之后别人做了什么（2026-12-01 改，照 gh-aw 的 label_command，
+    # 依据见 docs/调研/接issue的方式与权限.md）。同一个 issue 的运行由调用文件里的并发组排队。
     if: >-
-      github.event.issue.pull_request == null && (
-        (contains(fromJSON('["labeled","unlabeled"]'), github.event.action)
-          && github.event.label.name == 'agent-fix')
-        || (contains(fromJSON('["closed","deleted","transferred"]'), github.event.action)
-          && contains(github.event.issue.labels.*.name, 'agent-fix'))
-      )
-    # 同一个 issue 的检查排队，按先后一个一个跑，互相不取消；
-    # 要不要停掉正在跑的运行，由检查程序判断后调接口完成。
-    # 调用方不要再写同名的组。
-    concurrency:
-      group: agent-fix-issue-${{ github.event.issue.number }}
-      queue: max
+      github.event.action == 'labeled'
+      && github.event.label.name == 'agent-fix'
+      && github.event.issue.pull_request == null
     permissions:
-      issues: read     # 读 issue 和它的事件；查协作者权限只需要 metadata，令牌总是带着
-      actions: write   # 列出运行和产物、停掉运行、删掉过时的暂停 checkpoint
+      issues: write    # 留一条说明、摘掉标签；查协作者权限只需要 metadata，令牌总是带着
     runs-on: ubuntu-latest
-    # 停掉别的运行后要等它完全结束（它还要上传暂停 checkpoint、跑收尾），程序里最多等 7 分钟
+    # 调模型判断最多 4 分钟（repoaegis.triage.SECONDS），其余是装 Python、查权限、留言
     timeout-minutes: 10
     outputs:
-      action: ${{ steps.precheck.outputs.action }}
+      action: ${{ steps.precheck.outputs.action }}          # start、skip、stop
       reason: ${{ steps.precheck.outputs.reason }}
       labeler: ${{ steps.precheck.outputs.labeler }}
-      content_hash: ${{ steps.precheck.outputs.content_hash }}
-      artifact_name: ${{ steps.precheck.outputs.artifact_name }}
-      labeled_at: ${{ steps.precheck.outputs.labeled_at }}             # 运行的身份：issue 编号 + 这个时间
-      resume_run_id: ${{ steps.precheck.outputs.resume_run_id }}       # 有值时从这次运行的暂停 checkpoint 接着做
-      resume_artifact_id: ${{ steps.precheck.outputs.resume_artifact_id }}
-      kind: ${{ steps.precheck.outputs.kind }}                         # action 为 stop 时内容检查给的类别
+      labeled_at: ${{ steps.precheck.outputs.labeled_at }}  # 事件里 issue 的 updated_at，读别的 issue 时按它还原版本
+      comment_id: ${{ steps.precheck.outputs.comment_id }}  # 开工时留的那条说明，收尾时改它
     steps:
       # 取 RepoAegis 自己的代码，和这个工作流文件来自同一次提交
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -63,25 +53,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
-      # 开工前检查：这条事件是谁做的 + issue 现在的状态，决定停掉谁、要不要开工。只用标准库。
-      # 打标签的人有权限时，接着做内容检查（打标签那一刻的版本是谁改的、有没有图片附件），
-      # 再拿整理好的内容和正在跑的运行、暂停 checkpoint 比。标题和正文都从接口按打标签的时间倒推，不用事件里带的。
+      # 开工前检查：打标签的是不是有写权限的真人、issue 开着没有、正文里有没有图片附件，
+      # 都过了再调一次 DeepSeek 判断能不能交给 agent 做；
+      # 开工或不开工都在 issue 里留一条说明并摘掉标签。标题和正文用事件文件（GITHUB_EVENT_PATH）里那一版。只用标准库。
+      # DeepSeek 的钥匙只给这一步。这一步不在 AWF 里，跑的是 RepoAegis 自己的代码，不执行 issue 里的任何东西；
+      # 模型不拿工具，只回一段 JSON，由程序校验
       - id: precheck
         env:
+          OPENAI_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENAI_BASE_URL: https://api.deepseek.com
           GITHUB_TOKEN: ${{ github.token }}
-          EVENT_ACTION: ${{ github.event.action }}
-          SENDER: ${{ github.event.sender.login }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
           LABEL: agent-fix
           SNAPSHOT_PATH: ${{ runner.temp }}/snapshot.json
           CONTENT_PATH: ${{ runner.temp }}/content.json
           PYTHONPATH: repoaegis/src
         run: python -m repoaegis.precheck
-      # 开工时把快照和整理好的内容存成产物，名字带内容指纹，供之后的运行对比
+      # 开工时把快照和整理好的内容交给 agent 作业
       - if: steps.precheck.outputs.action == 'start'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ${{ steps.precheck.outputs.artifact_name }}
+          name: repoaegis-input
           path: |
             ${{ runner.temp }}/snapshot.json
             ${{ runner.temp }}/content.json
@@ -134,7 +125,7 @@ jobs:
       # （2026-10-31 实测，见 docs/调研/AWF沙箱实测.md 第七节）
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: ${{ needs.precheck.outputs.artifact_name }}
+          name: repoaegis-input
           path: ${{ github.workspace }}/agent-io/input
       # 官方安装步骤偶尔失败：它检查 gh 的那句管道有时序问题，会把合格的 gh 误判为不合格
       # （见 docs/调研/AWF沙箱实测.md "两个坑"），失败就再装一次
@@ -171,8 +162,12 @@ jobs:
       # 启动 AWF，在容器里跑 agent 程序。
       # - 用完整路径调 awf：sudo 用自己固定的 PATH，看不到安装步骤加的目录。
       # - 用完整路径调 Python 3.14：sudo 同样丢掉 setup-python 加的目录，容器里的 python3 是系统自带的 3.12。
-      # - 出网只放行运行机上读 issue 服务的那一个端口（AWF 文档 docs/usage.md "Host Access"，2026-11-02 实测）；
-      #   容器里要经 AWF 的代理访问它。其余网络白名单和装依赖一起定，模型地址等接模型时再加。
+      # - 出网白名单：运行机上读 issue 服务的那一个端口（AWF 文档 docs/usage.md "Host Access"，2026-11-02 实测），
+      #   容器里要经 AWF 的代理访问它；加上包管理器，让 agent 自己装目标仓库的依赖（2026-12-01 定：
+      #   Python 的 pypi.org、files.pythonhosted.org，Node 的 registry.npmjs.org；在代理后面能不能装成，待实测）。
+      # - 模型的钥匙只交给 AWF 的密钥代理（2026-12-01 接上，照 2026-11-03 实测的写法，见 docs/调研/AWF沙箱实测.md 第八节）：
+      #   真钥匙只放在这一步的 OPENAI_API_KEY，--openai-api-target 指向 DeepSeek；代理把上游地址自动加进白名单，
+      #   容器里只拿到代理地址和占位钥匙，agent 敲 env 也看不到真钥匙。
       # - 不用 --env-all，运行机上的变量一个都不带进去，程序要的用 -e 明着传。
       #   仓库名、运行号、RepoAegis 版本只用来写轨迹开头（2026-11-03 定）。
       - name: agent
@@ -180,13 +175,15 @@ jobs:
           IMAGE_TAG: ${{ steps.awf.outputs.image-tag || steps.awf-retry.outputs.image-tag }}
           PYTHON: ${{ steps.python.outputs.python-path }}
           REPOAEGIS_VERSION: ${{ job.workflow_sha }}
+          OPENAI_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: >-
           sudo -E "$(command -v awf)"
+          --openai-api-target api.deepseek.com
           --image-tag "$IMAGE_TAG"
           --container-workdir "$GITHUB_WORKSPACE/repo"
           --agent-timeout 65
           --enable-host-access
-          --allow-domains host.docker.internal
+          --allow-domains host.docker.internal,pypi.org,files.pythonhosted.org,registry.npmjs.org
           --allow-host-ports "$ISSUE_SERVICE_PORT"
           -e "PYTHONPATH=$GITHUB_WORKSPACE/repoaegis/src"
           -e "SNAPSHOT_PATH=$GITHUB_WORKSPACE/agent-io/input/snapshot.json"
@@ -203,7 +200,7 @@ jobs:
         run: |
           mkdir -p "$GITHUB_WORKSPACE/agent-io/output"
           cp "$RUNNER_TEMP/issue-service.log" "$GITHUB_WORKSPACE/agent-io/output/" || true
-      # 补丁、汇报、对话记录交给后面的作业；做完或出错都留 30 天，被叫停时的暂停 checkpoint 另行处理
+      # 补丁、汇报、对话记录交给后面的作业，留 30 天；被取消时还不上传（docs/checkpoint与监控.md 第六节）
       - if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
