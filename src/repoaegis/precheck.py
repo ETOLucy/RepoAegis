@@ -7,6 +7,9 @@
 - 打标签的必须是真人账号，并且在仓库里是 Write、Maintain、Admin（接口里 permission 为 admin 或 write）。
   不是就安静结束：不留言、不摘标签，原因写进运行摘要。
 - issue 已关闭：同样安静结束。
+- 这个 issue 已经有 RepoAegis 开的、还开着的 PR：不开工，留言请人先合并或关掉它（2026-12-01 用户按推荐定，
+  docs/深挖设计与代码讲解.md 第四节 D2）。实测里重新打标签会再开一个 PR，旧的不动，每个都带自己的记忆提交，
+  合并时冲突。认 PR 只看分支名前缀（repoaegis.publish.branch_prefix）和分支在本仓库，不调模型、不花钱。
 - 标题和正文用事件里带的那一版，也就是打标签那一刻的内容，之后再改不影响这次运行。
   打标签的人替这一版担保，不再查是谁改的。
 - 正文里有图片、视频或上传的文件：不开工，在 issue 里说明。
@@ -22,7 +25,8 @@
 一次检查走的路：
 
   第 1 步  读触发事件。                                     read_event
-  第 2 步  打标签的人是不是有写权限的真人、issue 开着没有。      decide
+  第 2 步  打标签的人是不是有写权限的真人、issue 开着没有、     decide
+           有没有还开着的 RepoAegis PR。                     open_pull_requests
   第 3 步  整理内容：清洗，找图片和附件。                      prepare_content
   第 4 步  调模型判断能不能交给 agent 做。                     decide（repoaegis.triage.judge）
   第 5 步  在 issue 里留一条说明，摘掉标签。                   respond
@@ -41,11 +45,14 @@ from datetime import UTC, datetime
 from repoaegis.issue_content import find_media
 from repoaegis.github_api import GitHub, expect_ok, is_allowed
 from repoaegis.model import DeepSeek
+from repoaegis.publish import branch_prefix
 from repoaegis.sanitize import sanitize_body, sanitize_title
 from repoaegis.triage import Triage, TriageError, judge
 
 # 留言里的标记，以后收尾和定时对账靠它认出 RepoAegis 自己的留言
 COMMENT_MARKER = "<!-- repoaegis -->"
+# 查开着的 PR 最多翻几页（每页 100 个）。超过 1000 个开着的 PR 的仓库，后面的不查（暂定）
+MAX_PR_PAGES = 10
 
 
 # ---------------------------------------------------------------------------
@@ -97,12 +104,31 @@ class Decision:
     reason: str  # 写进日志和运行摘要，给维护者看
     content: dict | None = None  # start 时交给 agent 的内容
     media: tuple = ()  # stop 时找到的图片和附件（issue_content.Media）
-    stop_kind: str = ""  # stop 的原因：media（图片附件）、rejected（模型判断不做）、check_failed（检查出错）
+    stop_kind: str = ""  # stop 的原因：media（图片附件）、open_pr（已有开着的 PR）、rejected（模型判断不做）、
+    #                     check_failed（检查出错）
+    open_prs: tuple = ()  # stop_kind 为 open_pr 时，这个 issue 还开着的 RepoAegis PR 编号
     triage: Triage | None = None  # 模型的判断结果，start 和 rejected 时有
 
 
 # 调模型判断：收到整理好的内容，返回 Triage，出错抛 TriageError
 Judge = Callable[[dict], Triage]
+
+
+def open_pull_requests(github: GitHub, repo: str, issue: int) -> list[int]:
+    """这个 issue 还开着的 RepoAegis PR：分支名以 branch_prefix(issue) 开头、分支在本仓库。按编号排好。"""
+    prefix, found = branch_prefix(issue), []
+    url = f"/repos/{repo}/pulls?state=open&per_page=100"
+    for _ in range(MAX_PR_PAGES):
+        response = github.get(url)
+        expect_ok(response, "查找开着的 PR")
+        for pr in response.data or []:
+            head = pr.get("head") or {}
+            if str(head.get("ref", "")).startswith(prefix) and (head.get("repo") or {}).get("full_name") == repo:
+                found.append(pr["number"])
+        if not response.next_url:
+            break
+        url = response.next_url
+    return sorted(found)
 
 
 def decide(github: GitHub, repo: str, event: Event, label: str, judge: Judge) -> Decision:
@@ -121,6 +147,10 @@ def decide(github: GitHub, repo: str, event: Event, label: str, judge: Judge) ->
         return Decision("skip", f"issue #{event.number} 已关闭，不处理")
 
     who = f"{event.sender}（{role}）打上了 {label}"
+    prs = open_pull_requests(github, repo, event.number)
+    if prs:
+        return Decision("stop", f"{who}，但这个 issue 还有开着的 PR：{', '.join(f'#{n}' for n in prs)}",
+                        stop_kind="open_pr", open_prs=tuple(prs))
     content = prepare_content(event)
     media = find_media(content["body"])
     if media:
@@ -180,6 +210,8 @@ MEDIA_TEXT = ("RepoAegis did not start: the description contains {count} image(s
               "which are not supported yet. Describe them in text and add `{label}` again. Details: {run_url}")
 CHECK_FAILED_TEXT = ("RepoAegis did not start: the check before starting failed. "
                      "Add `{label}` again to retry. Details: {run_url}")
+OPEN_PR_TEXT = ("RepoAegis did not start: it already opened {prs} for this issue, still open. Merge or close "
+                "{them} first, then add `{label}` again to start over. Details: {run_url}")
 REJECTED_HEAD = "RepoAegis did not start on this issue:"
 REJECTED_QUESTIONS = "Please answer these in the description:"
 REJECTED_TAIL = "Then add `{label}` again. Details: {run_url}"
@@ -217,6 +249,11 @@ def comment_text(decision: Decision, event: Event, label: str, run_url: str) -> 
         text = START_TEXT.format(label=label, sender=event.sender, run_url=run_url)
     elif decision.stop_kind == "rejected":
         text = rejected_text(decision.triage, label, run_url)
+    elif decision.stop_kind == "open_pr":
+        prs = ", ".join(f"#{number}" for number in decision.open_prs)
+        many = len(decision.open_prs) > 1
+        text = OPEN_PR_TEXT.format(prs=f"pull requests {prs}" if many else f"pull request {prs}",
+                                   them="them" if many else "it", label=label, run_url=run_url)
     elif decision.stop_kind == "check_failed":
         text = CHECK_FAILED_TEXT.format(label=label, run_url=run_url)
     else:

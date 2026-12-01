@@ -58,10 +58,12 @@ IMAGE = "![x](https://example.com/a.png)"
 
 
 class FakeGitHub:
-    """代替 GitHub：权限按 ROLES 回答，记下留言和摘标签。"""
+    """代替 GitHub：权限按 ROLES 回答，开着的 PR 按 pulls 回答（列表，每项是一页），记下留言和摘标签。"""
 
-    def __init__(self, comment_status=201, label_status=200):
+    def __init__(self, comment_status=201, label_status=200, pulls=None, pulls_status=200):
         self.asked = []
+        self.pulls = pulls or [[]]
+        self.pulls_status = pulls_status
         self.posts = []
         self.deletes = []
         self.comment_status = comment_status
@@ -69,6 +71,10 @@ class FakeGitHub:
 
     def get(self, path):
         self.asked.append(path)
+        if "/pulls?" in path:
+            page = int(path.split("&page=")[1]) if "&page=" in path else 1
+            more = f"/repos/{REPO}/pulls?state=open&per_page=100&page={page + 1}" if page < len(self.pulls) else None
+            return Response(self.pulls_status, self.pulls[page - 1], more)
         login = path.split("/collaborators/")[1].split("/")[0]
         if login not in ROLES:
             return Response(404)
@@ -139,6 +145,34 @@ class DecideTest(unittest.TestCase):
         # 没权限的人打的标签，带不带图片都只是安静结束
         decision = decide(FakeGitHub(), REPO, event("triager", body=IMAGE), LABEL, accept)
         self.assertEqual(decision.action, "skip")
+
+    def test_open_repoaegis_pr_stops_without_asking_the_model(self):
+        # 2026-12-01 用户按推荐定（D2）：还有开着的 RepoAegis PR 就不开工。翻页也要看；
+        # 别的 issue 的、别人仓库分支上的、名字只是相近的都不算
+        def pr(number, ref, repo=REPO):
+            return {"number": number, "head": {"ref": ref, "repo": {"full_name": repo}}}
+
+        pulls = [[pr(30, "repoaegis/issue-80-1"), pr(31, "repoaegis/issue-8-111"), pr(32, "feature/x")],
+                 [pr(27, "repoaegis/issue-8-222"), pr(33, "repoaegis/issue-8-9", "fork/demo"), pr(34, "repoaegis/issue-8")]]
+        judge = FakeJudge()
+        github = FakeGitHub(pulls=pulls)
+        decision = decide(github, REPO, event(), LABEL, judge)
+        self.assertEqual((decision.action, decision.stop_kind, decision.open_prs), ("stop", "open_pr", (27, 31)))
+        self.assertEqual(judge.seen, [])
+        respond(github, REPO, event(), decision, LABEL, RUN_URL)
+        body = github.posts[0][1]["body"]
+        self.assertIn("it already opened pull requests #27, #31 for this issue, still open. Merge or close them", body)
+        self.assertIn(RUN_URL, body)
+        self.assertEqual(github.deletes, [f"/repos/{REPO}/issues/8/labels/agent-fix"])
+        one = decide(FakeGitHub(pulls=[[pr(31, "repoaegis/issue-8-111")]]), REPO, event(), LABEL, judge)
+        github = FakeGitHub()
+        respond(github, REPO, event(), one, LABEL, RUN_URL)
+        self.assertIn("pull request #31 for this issue, still open. Merge or close it first", github.posts[0][1]["body"])
+
+    def test_failed_pr_lookup_raises(self):
+        # 查不了 PR（比如调用文件没给 pull-requests 权限）就报错，作业标红，不留言不摘标签
+        with self.assertRaises(RuntimeError):
+            decide(FakeGitHub(pulls_status=403), REPO, event(), LABEL, accept)
 
     def test_skips_do_not_ask_the_model(self):
         judge = FakeJudge()

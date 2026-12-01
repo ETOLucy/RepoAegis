@@ -28,7 +28,7 @@
   第 5 步  提炼这次运行的仓库经验，写成建议交给人审。           memory.propose_memory
 
 交卷后审查（2026-12-01 定，见 repoaegis.review）：审查和 agent 用同一个模型对象，但另起一段对话，
-只看 issue 和补丁。审查要求修改时，主循环把意见交回 agent，这里同时让 submit 能再交一次。
+看 issue、补丁和 agent 的汇报。审查要求修改时，主循环把意见交回 agent，这里同时让 submit 能再交一次。
 
 运行中的回退点（2026-12-01 定，见 repoaegis.snapshots、repoaegis.tools.rewind）：回退点和 rewind 工具共用
 一个 Snapshots；每个点顺带记下 submit 的待确认补丁，退回时放回去，对话和 submit 的状态才对得上

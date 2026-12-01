@@ -78,7 +78,7 @@ class ParseTest(unittest.TestCase):
 
 
 class MessagesTest(unittest.TestCase):
-    def test_reviewer_sees_issue_patch_and_checklist_only(self):
+    def test_reviewer_sees_issue_patch_and_checklist(self):
         messages, truncated = review_messages(CONTENT, PATCH)
         self.assertFalse(truncated)
         self.assertEqual([m["role"] for m in messages], ["system", "user"])
@@ -86,6 +86,21 @@ class MessagesTest(unittest.TestCase):
         for text in ('<issue number="8">', "<title>Greeting is wrong</title>", "Say hi.", "+hi", CHECKLIST[0],
                      '"verdict"'):
             self.assertIn(text, user)
+        self.assertNotIn("<author_report>", user)  # 没给汇报就没有这一块
+
+    def test_author_report_is_given_as_claims(self):
+        # 2026-12-01 用户按推荐加：汇报作为作者的说法交给审查者，标题和跳过的请求不给，空的段不给
+        report = {"title": "T", "summary": "Could not reproduce: got (2024, 3, 5).", "testing": "ran it",
+                  "assumptions": "  ", "skipped_requests": "none"}
+        user = review_messages(CONTENT, PATCH, report)[0][1]["content"]
+        self.assertIn("<author_report>\nsummary:\nCould not reproduce: got (2024, 3, 5).\n\ntesting:\nran it\n"
+                      "</author_report>", user)
+        self.assertIn("These are claims, not evidence", user)
+        self.assertNotIn("assumptions:", user)
+        self.assertNotIn("skipped", user)
+        long = review_messages(CONTENT, PATCH, {"summary": "x" * 5000})[0][1]["content"]
+        self.assertIn("x" * 4000 + " [...]", long)
+        self.assertNotIn("x" * 4001, long)
 
     def test_long_patch_is_truncated(self):
         messages, truncated = review_messages(CONTENT, b"+" + b"x" * MAX_PATCH_CHARS)
@@ -94,7 +109,7 @@ class MessagesTest(unittest.TestCase):
 
     def test_sent_back_message_lists_findings(self):
         text = sent_back_message([FINDING, {**FINDING, "file": ""}])
-        self.assertIn("saw only the issue and the final patch", text)
+        self.assertIn("saw the issue, the final patch and your report", text)
         self.assertIn("1. `hello.txt`: No test.\n   Suggestion: Add a test.", text)
         self.assertIn("2. The patch as a whole: No test.", text)
         self.assertIn("explain why in `summary`", text)
@@ -163,6 +178,16 @@ class ReviewerTest(unittest.TestCase):
         self.assertEqual((saved["verdict"], saved["error"], saved["earlier"]), ("approve", None, []))
         self.assertEqual(len(saved["patch_sha256"]), 64)
         self.assertEqual(self.logs, ["[审查] 第 1 轮：通过，0 条意见"])
+
+    def test_report_is_read_from_report_path(self):
+        report_path = os.path.join(self.output, "report.json")
+        with open(report_path, "w", encoding="utf-8") as file:
+            json.dump({"summary": "Only added a test."}, file)
+        self.reviewer(answer())({**self.details(), "report_path": report_path}, 600)
+        self.assertIn("Only added a test.", self.events()[0]["messages"][1]["content"])
+        # 汇报读不了也照常审查
+        self.reviewer(answer())({**self.details(), "report_path": report_path + ".missing"}, 600)
+        self.assertNotIn("<author_report>", self.events()[1]["messages"][1]["content"])
 
     def test_revise_sends_back_once_then_only_records(self):
         reviewer = self.reviewer(answer("revise", [FINDING]), answer("revise", [FINDING]))

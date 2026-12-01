@@ -454,7 +454,7 @@ def _add_review(builder: _Builder, root: str, start: dict, event: dict) -> None:
     builder.add(
         "review", "generation", event["start"], event["end"], root,
         input={"messages": event.get("messages") or []}, output=event.get("response"),
-        metadata={"说明": "交卷后审查：审查者只看 issue 和最终补丁，看不到 agent 的对话过程",
+        metadata={"说明": "交卷后审查：审查者看 issue、最终补丁和 agent 的汇报，看不到 agent 的对话过程",
                   "第几轮": event.get("round"), "结论": conclusion, "意见": event.get("findings") or [],
                   "审查出错": error, "补丁被截断": "是" if event.get("patch_truncated") else None,
                   "结束原因": explain_finish(event.get("finish_reason")), "重试次数": event.get("retries")},

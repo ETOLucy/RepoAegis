@@ -40,6 +40,7 @@ jobs:
       && github.event.issue.pull_request == null
     permissions:
       issues: write    # 留一条说明、摘掉标签；查协作者权限只需要 metadata，令牌总是带着
+      pull-requests: read  # 查这个 issue 还有没有开着的 RepoAegis PR（2026-12-01 加）
     runs-on: ubuntu-latest
     # 调模型判断最多 4 分钟（repoaegis.triage.SECONDS），其余是装 Python、查权限、留言
     timeout-minutes: 10

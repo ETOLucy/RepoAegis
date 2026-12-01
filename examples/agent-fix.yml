@@ -30,7 +30,7 @@ jobs:
     permissions:
       issues: write         # 留言、摘标签、收尾时更新说明
       contents: write       # 克隆本仓库；发布时推新分支（只有发布作业拿写权限）
-      pull-requests: write  # 开草稿 PR（只有发布作业拿写权限）；agent 运行中按编号读 issue 时查得出它是 PR
+      pull-requests: write  # 开草稿 PR（只有发布作业拿写权限）；开工前检查查这个 issue 有没有开着的 PR；agent 按编号读 issue 时查得出它是 PR
       actions: read         # 定时对账查运行有没有结束
     uses: ETOLucy/RepoAegis/.github/workflows/agent-fix.yml@main
     # 可选：在 Langfuse 网页上回看每次运行的完整过程。不用就删掉 with: 这两行和 secrets: 里两个 LANGFUSE_ 开头的。

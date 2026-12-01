@@ -46,8 +46,13 @@ class Published:
     reason: str = ""  # 英文一句，skipped 和 failed 时收尾留言用；不含 agent 写的文字
 
 
+def branch_prefix(issue: int) -> str:
+    """这个 issue 的分支都以它开头。开工前检查用它找这个 issue 还开着的 PR。"""
+    return f"repoaegis/issue-{issue}-"
+
+
 def branch_name(issue: int, run_id: str) -> str:
-    return f"repoaegis/issue-{issue}-{run_id}"
+    return f"{branch_prefix(issue)}{run_id}"
 
 
 # ---------------------------------------------------------------------------
