@@ -167,6 +167,10 @@ jobs:
           echo "::error::读 issue 服务没有启动"
           exit 1
       # 启动 AWF，在容器里跑 agent 程序。
+      # - sudo 只带上 OPENAI_API_KEY 这一个变量（--preserve-env=OPENAI_API_KEY）。2026-12-01 实跑发现运行机的 sudo
+      #   报 "preserving the entire environment is not supported, '-E' is ignored"，-E 不再管用，钥匙没交到 AWF，
+      #   agent 开工就报没有钥匙（运行 46658032814）。只列这一个也更好：别的变量本来就不该带进去。
+      #   不写成 sudo env OPENAI_API_KEY=...，那样钥匙会出现在进程的命令行参数里。
       # - 用完整路径调 awf：sudo 用自己固定的 PATH，看不到安装步骤加的目录。
       # - 用完整路径调 Python 3.14：sudo 同样丢掉 setup-python 加的目录，容器里的 python3 是系统自带的 3.12。
       # - 出网白名单：运行机上读 issue 服务的那一个端口（AWF 文档 docs/usage.md "Host Access"，2026-11-02 实测），
@@ -185,7 +189,7 @@ jobs:
           REPOAEGIS_CONTEXT: ${{ inputs.context_strategy }}
           OPENAI_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: >-
-          sudo -E "$(command -v awf)"
+          sudo --preserve-env=OPENAI_API_KEY "$(command -v awf)"
           --openai-api-target api.deepseek.com
           --image-tag "$IMAGE_TAG"
           --container-workdir "$GITHUB_WORKSPACE/repo"
@@ -349,8 +353,9 @@ jobs:
         with:
           name: agent-output
           path: ${{ runner.temp }}/agent-output
-      # 产出检查没跑时没有这个产物
-      - continue-on-error: true
+      # 产出检查没跑时没有这个产物，那时不去下载，免得页面上多一条下载失败的报错
+      - if: needs.check.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: repoaegis-check

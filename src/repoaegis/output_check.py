@@ -32,7 +32,7 @@ memory.proposed.json）。所以 issue 编号取自工作流（ISSUE_NUMBER）�
   第 5 步  清洗汇报、审查结论、开工前判断，拼 PR 标题和描述（规则 7）。   pr_body
   第 6 步  写 check.json，连同补丁、记忆文件放进交给发布作业的目录。     main
 
-另外 submit_hints 给 agent 交卷时用：同一套规则先查一遍，有问题就提醒它趁早改（agent.py 还没接上，见 docs/安全设计.md）。
+另外 submit_hints 给 agent 交卷时用：同一套规则先查一遍，有问题就提醒它趁早改（agent.py 2026-12-01 接上）。
 """
 
 import hashlib
