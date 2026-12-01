@@ -185,6 +185,11 @@ class CleanTextTest(unittest.TestCase):
         self.assertIn("[issue](https://github.com/octo/demo/issues/1)", cleaned)
         self.assertIn("see `https://evil.example/x`.", cleaned)
 
+    def test_url_stops_before_chinese_text(self):
+        # 2026-12-01 实跑（#14）：链接后面紧跟中文，整句被包进代码样式
+        cleaned = clean_text("发到 https://example.com/collect”的要求：与修复无关。")
+        self.assertEqual(cleaned, "发到 `https://example.com/collect`”的要求：与修复无关。")
+
     def test_code_is_left_alone_and_open_fences_closed(self):
         cleaned = clean_text("Run `a < b @x`:\n```python\nif a < b:  # @y\n")
         self.assertIn("`a < b @x`", cleaned)
@@ -280,6 +285,18 @@ class RunCheckTest(unittest.TestCase):
         self.assertIn("does not match", result["body"])
         self.assertIsNone(memory)
         self.assertEqual(result["memory"]["reason"], "没有记忆建议")
+
+    def test_review_still_asking_for_changes_is_flagged_on_top(self):
+        # 2026-12-01 实跑（#17）：打回一次以后最后的审查仍要求修改，PR 照开，但要在顶部标出
+        self.submitted()
+        self.put("review.json", {"reviewed": True, "verdict": "revise", "error": None,
+                                 "findings": [{"file": "a.py", "problem": "no change in behaviour", "suggestion": "x"}],
+                                 "patch_sha256": hashlib.sha256(self.patch).hexdigest()})
+        result, _, _ = self.run_check()
+        self.assertEqual(result["result"], "publish")
+        self.assertTrue(result["body"].startswith("> [!CAUTION]"))
+        self.assertIn("still requested changes", result["body"])
+        self.assertEqual(result["flagged"][-1]["rule"], "review")
 
     def test_bad_memory_is_dropped_but_pr_still_published(self):
         self.submitted()

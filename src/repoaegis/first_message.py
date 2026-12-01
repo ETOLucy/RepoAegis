@@ -59,6 +59,7 @@ Rules:
 - If an approach is not working, use `rewind` to go back to an earlier checkpoint instead of piling more fixes on top.
 - Do not push or open a pull request. RepoAegis does that after you submit.
 - If the issue is too unclear to act on, change nothing and call `submit`, saying in `summary` what is missing.
+- If you cannot reproduce the reported problem, change nothing and call `submit`. In `summary`, say what you ran and what you saw. Do not make a change only so that there is something to submit.
 - Write your submission in the language of the issue."""
 
 

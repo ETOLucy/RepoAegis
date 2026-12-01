@@ -262,7 +262,11 @@ class TriageCommentTest(unittest.TestCase):
 
     def test_question_type(self):
         result = triage(decision="reject", request_type="question", failed_rules=[1])
-        self.assertIn("it reads as a question", self.comment(FakeJudge(result)))
+        body = self.comment(FakeJudge(result))
+        self.assertIn("it reads as a question", body)
+        # 没有要回答的问题，就不说 "Then add ... again"（2026-12-01 实跑 #12）
+        self.assertNotIn("Then add", body)
+        self.assertIn("rewrite the issue as one and add `agent-fix` again", body)
 
     def test_check_failed(self):
         body = self.comment(FakeJudge(error="调模型出错（failed）：HTTP 402 账户余额不足"))

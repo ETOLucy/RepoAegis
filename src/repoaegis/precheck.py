@@ -183,6 +183,9 @@ CHECK_FAILED_TEXT = ("RepoAegis did not start: the check before starting failed.
 REJECTED_HEAD = "RepoAegis did not start on this issue:"
 REJECTED_QUESTIONS = "Please answer these in the description:"
 REJECTED_TAIL = "Then add `{label}` again. Details: {run_url}"
+# 没有要回答的问题时（提问、讨论这类），"Then" 没有前文（2026-12-01 实跑 #12）
+REJECTED_TAIL_NO_QUESTIONS = ("If you meant to ask for a change to the repository, rewrite the issue as one and "
+                              "add `{label}` again. Details: {run_url}")
 AI_NOTE = "_This check was made by an AI model and can be wrong._"
 
 # 规则 1 没过：按类型换一句固定的话，不引用原文
@@ -232,7 +235,8 @@ def rejected_text(triage: Triage, label: str, run_url: str) -> str:
     parts = [REJECTED_HEAD + "\n" + "\n".join(f"- {reason}" for reason in reasons)]
     if questions:
         parts.append(REJECTED_QUESTIONS + "\n" + "\n".join(f"- {quote_question(q)}" for q in questions))
-    parts += [REJECTED_TAIL.format(label=label, run_url=run_url), AI_NOTE]
+    tail = REJECTED_TAIL if questions else REJECTED_TAIL_NO_QUESTIONS
+    parts += [tail.format(label=label, run_url=run_url), AI_NOTE]
     return "\n\n".join(parts)
 
 

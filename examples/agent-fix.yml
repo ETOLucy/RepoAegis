@@ -3,7 +3,7 @@
 # 开 PR 前要在仓库的 Settings → Actions → General → Workflow permissions 里勾上
 # "Allow GitHub Actions to create and approve pull requests"：RepoAegis 用工作流自带的令牌（GITHUB_TOKEN）开草稿 PR，
 # 不勾就开不出来。用这个令牌推上去的分支不会触发仓库自己的 CI，要跑 CI，审 PR 的人手动触发或推一个提交。
-# RepoAegis 只开草稿 PR；据说免费套餐的私有仓库不支持草稿 PR（待实测），那样会开不出来，不会退而开普通 PR。
+# RepoAegis 只开草稿 PR（2026-12-01 实测：免费套餐的私有仓库也能开）。
 name: RepoAegis
 
 on:

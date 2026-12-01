@@ -113,7 +113,7 @@ MAX_SUMMARY_CHARS = 500  # 没有改动时，收尾留言里引用 agent 说明�
 @dataclass(frozen=True)
 class Finding:
     level: str  # block（拦下）或 flag（标出）
-    rule: str  # protected、dependency、size、symlink、submodule、executable、binary、secret、ignored、patch、report
+    rule: str  # protected、dependency、size、symlink、submodule、executable、binary、secret、ignored、patch、report、review
     message: str  # 英文一句，交卷时提醒 agent，拦下时写进 issue 留言，标出时写进 PR 描述；路径都经 code() 处理
 
 
@@ -426,7 +426,10 @@ def check_memory(data: bytes) -> str | None:
 
 _IMAGE = re.compile(r"!\[[^\]\n]*\]\s*(?:\([^)\n]*\)|\[[^\]\n]*\])")
 _LINK = re.compile(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+[^)\n]*)?\)")
-_URL = re.compile(r"(?<![\w`])(?:(?:https?|ftp)://|www\.)[^\s<>`\"'\]]+", re.IGNORECASE)
+# 只认 ASCII：2026-12-01 实跑（#14）里链接后面紧跟中文，整句被当成链接包进代码样式，反引号错位。
+# 忽略大小写只用在协议名上：整体加 IGNORECASE 时，排除非 ASCII 的范围会按大小写折叠把 i、k、s 也排除掉
+# （U+0131、U+212A、U+017F 折叠成它们）
+_URL = re.compile(r"(?<![\w`])(?i:(?:https?|ftp)://|www\.)[^\s<>`\"'\]\u0080-\U0010ffff]+")
 _MENTION = re.compile(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9._-]+)?)")
 _CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]*"
                       r"(?:(?:[\w.-]+/[\w.-]+)?#\d+|https://(?:www\.)?github\.com/[^\s/]+/[^\s/]+/(?:issues|pull)/\d+)",
@@ -543,6 +546,12 @@ def review_section(review, patch: bytes) -> list[str]:
     return lines
 
 
+def review_unresolved(review, patch: bytes) -> bool:
+    """审查结果和这份补丁对得上，并且最后结论仍是要求修改。对不上的由 review_section 另写说明。"""
+    return (isinstance(review, dict) and review.get("verdict") == "revise" and not review.get("error")
+            and review.get("patch_sha256") == hashlib.sha256(patch).hexdigest())
+
+
 def pr_body(report: dict, triage: dict | None, review, patch: bytes, flagged: list[Finding], memory: bool,
             issue: int, run_url: str) -> str:
     """草稿 PR 的描述。agent 和模型写的每一段都经过 clean_text；Closes #N、运行链接由程序加。"""
@@ -649,6 +658,12 @@ def run_check(output_dir: str, content: dict, repo: str, issue: int, run_url: st
     findings = report_findings + check_patch(patch, repo, base)
     blocked = [finding for finding in findings if finding.level == BLOCK]
     flagged = [finding for finding in findings if finding.level == FLAG]
+    # 2026-12-01 实跑（#17，运行 46665976049）：打回一次以后，最后一次审查仍要求修改，PR 照开，
+    # 可意见埋在描述中间。照开不变（人来定），只在顶部标出
+    review = _read_json(os.path.join(output_dir, REVIEW_FILE))
+    if review_unresolved(review, patch):
+        flagged.append(Finding(FLAG, "review",
+                               "the automated review still requested changes after the agent revised the patch"))
     result.update(blocked=[asdict(f) for f in blocked], flagged=[asdict(f) for f in flagged],
                   patch_sha256=hashlib.sha256(patch).hexdigest())
     if blocked:
@@ -662,7 +677,6 @@ def run_check(output_dir: str, content: dict, repo: str, issue: int, run_url: st
     else:
         result["memory"]["reason"] = memory_problem
         memory_data = None
-    review = _read_json(os.path.join(output_dir, REVIEW_FILE))
     result.update(result="publish", reason=f"可以发布，标出 {len(flagged)} 项", title=clean_title(report["title"]),
                   body=pr_body(report, content.get("triage"), review, patch, flagged, memory_data is not None,
                                issue, run_url))

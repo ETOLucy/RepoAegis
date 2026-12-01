@@ -224,7 +224,10 @@ class Editor:
 
     def _str_replace(self, path: str, old_str, new_str, details: dict) -> ToolResult:
         if not isinstance(old_str, str) or old_str == "":
-            raise _Refused("`old_str` is required for `str_replace` and must be a non-empty string.")
+            # 2026-12-01 实跑（运行 46665250482）：agent 想往空文件里写内容，用了空的 old_str 被拒，白走一步。
+            # 提示它该用哪个命令
+            raise _Refused("`old_str` is required for `str_replace` and must be a non-empty string. "
+                           "To add text to an empty file, use `insert` with `insert_line` 0.")
         if not isinstance(new_str, str):
             raise _Refused("`new_str` must be a string.")
         if old_str == new_str:
