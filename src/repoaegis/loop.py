@@ -9,7 +9,7 @@ docs/agent怎么干活.md 第一节）：
   默认 2000 万是暂填的，要在测试仓库实测一次运行用多少再定。每次调模型之前检查，所以最后一次回复要的工具照样执行完，
   刚好在这一步交卷算交上（照 OpenHands）。seconds_used 是开工前已经用掉的时间，以后从 checkpoint 接着做时用。
 - token 按账单算：每次调用的输入（含命中缓存的）加输出（含思考的），不按钱算。
-- 不设步数上限，不做卡死检测，不做遮蔽和摘要。
+- 不设步数上限，不做卡死检测，不做摘要。
 - 模型调用失败（临时错误由模型那边自己重试，重试完还失败）或对话超长，按出错结束。
 - 工具抛异常说明环境坏了，按出错结束（见 repoaegis.tools）。
 
@@ -31,6 +31,10 @@ docs/agent怎么干活.md 第一节）：
 - 交卷被打回时：先 set_floor（不许退回到打回之前），再强制存一个点，提示加在打回消息的末尾。
 - 用时、token 照常累计，回退不退还；轨迹里被截掉的那一段，由 langfuse_upload 按 rewind 事件标成丢弃。
 
+上下文管理 context（2026-12-01 加，见 repoaegis.context）：每次调模型之前，由它把完整对话换成这次发给模型的那份；
+messages 和轨迹仍是完整原文，回退照样截 messages 本身。它这一步新遮蔽了东西，就先写一条 context_edit 事件、
+打一行日志，再调模型。不给就是全保留。
+
 每一步写进轨迹文件（格式见 repoaegis.langfuse_upload 的说明），同时往标准输出打一行，
 在 Actions 页面上能实时看到。轨迹的第一行 run_start 由调用方写，它知道仓库、issue 这些信息。
 """
@@ -42,6 +46,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from repoaegis.context import Context
 from repoaegis.snapshots import Snapshots
 from repoaegis.tools import Tool, call_tool
 
@@ -138,10 +143,11 @@ class _State:
 def run(model: Model, tools: dict[str, Tool], messages: list[dict], trajectory: Trajectory,
         limits: Limits = Limits(), seconds_used: float = 0.0,
         clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
-        on_submit: OnSubmit | None = None, checkpoints: Snapshots | None = None) -> Outcome:
+        on_submit: OnSubmit | None = None, checkpoints: Snapshots | None = None,
+        context: Context | None = None) -> Outcome:
     """跑到结束，返回结局。messages 是开头的系统提示和任务，循环往里追加，回退时截短。
 
-    on_submit 是交卷后的钩子，checkpoints 是运行中的回退点，见模块说明；都可以不给。
+    on_submit 是交卷后的钩子，checkpoints 是运行中的回退点，context 是上下文管理，见模块说明；都可以不给。
     """
     specs = [tool.spec() for tool in tools.values()]
     state = _State(started=clock(), seconds_used=seconds_used)
@@ -149,7 +155,7 @@ def run(model: Model, tools: dict[str, Tool], messages: list[dict], trajectory: 
     try:
         while state.outcome is None:
             state.outcome = _step(model, tools, specs, messages, trajectory, limits, state, clock, log, on_submit,
-                                  checkpoints)
+                                  checkpoints, context)
     except Exception as exc:  # 循环自己的毛病也要留下结局，收尾作业才知道发生了什么
         state.outcome = Outcome("error", f"主循环出错：{type(exc).__name__}: {exc}")
     if state.sent_back and state.outcome.outcome not in ("submitted", "no_change"):
@@ -163,8 +169,8 @@ def run(model: Model, tools: dict[str, Tool], messages: list[dict], trajectory: 
 
 
 def _step(model, tools, specs, messages, trajectory, limits, state, clock, log, on_submit=None,
-          checkpoints=None) -> Outcome | None:
-    """走一步：检查上限 → 调模型 → 执行工具。返回结局表示结束，None 表示继续。"""
+          checkpoints=None, context=None) -> Outcome | None:
+    """走一步：检查上限 → 换出这次发给模型的对话 → 调模型 → 执行工具。返回结局表示结束，None 表示继续。"""
     elapsed = state.seconds_used + clock() - state.started
     if elapsed >= limits.seconds:
         return _stop(trajectory, log, "timeout", f"累计用时 {elapsed / 60:.1f} 分钟，达到 {limits.seconds / 60:g} 分钟上限")
@@ -172,9 +178,10 @@ def _step(model, tools, specs, messages, trajectory, limits, state, clock, log, 
         return _stop(trajectory, log, "limit", f"累计用了 {state.tokens:,} token，达到 {limits.tokens:,} 上限")
 
     state.step += 1
+    sent = _prepare(context, messages, state, trajectory, log)
     start, tick = now(), clock()
     try:
-        reply = model(messages, specs, limits.seconds - elapsed)
+        reply = model(sent, specs, limits.seconds - elapsed)
     except ModelError as exc:
         trajectory.write({"type": "model_call", "step": state.step, "start": start, "end": now(),
                           "retries": exc.retries, "error": f"{exc.kind}: {exc}"})
@@ -247,6 +254,22 @@ def _step(model, tools, specs, messages, trajectory, limits, state, clock, log, 
             return None
     _save(checkpoints, messages, state, trajectory, log)
     return None
+
+
+def _prepare(context, messages, state, trajectory, log) -> list[dict]:
+    """这次发给模型的对话。新遮蔽了东西就写 context_edit 事件；原文没能存进文件只记警告，那几条这次不遮蔽。"""
+    if context is None:
+        return messages
+    prepared = context.prepare(messages, state.step)
+    if prepared.warning:
+        _note(trajectory, log, prepared.warning, "WARNING")
+    if prepared.edit:
+        edit = prepared.edit
+        # time 放在 type 后面，和别的事件一样排在前头，读轨迹时好看
+        trajectory.write({"type": edit["type"], "time": now(), **{k: v for k, v in edit.items() if k != "type"}})
+        log(f"[第 {state.step} 步] 上下文：{len(edit['masked'])} 条较早的工具输出换成占位文字，"
+            f"少发 {edit['chars_removed']:,} 字符（{edit['strategy']}）")
+    return prepared.messages
 
 
 def _skip(calls, text, messages, trajectory, state, answer=True) -> None:

@@ -8,7 +8,10 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from repoaegis.context import Context
 from repoaegis.langfuse_upload import batches, build, explain_exit, read_trajectory, upload, usage_details
+from repoaegis.loop import ModelError, ModelReply, Trajectory, run
+from repoaegis.tools import Tool, ToolResult
 
 REPO = "octo/demo"
 START = {
@@ -290,6 +293,82 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(by_name(spans, "checkpoint")[0]["parentSpanId"], root)
         output = json.loads(attrs(by_name(spans, "agent-fix")[0])["langfuse.observation.output"])["content"]
         self.assertIn("回退 2 次", output)
+
+    def test_context_edit_is_one_step_and_model_input_shows_what_the_model_got(self):
+        # 用真的主循环和上下文管理写一份轨迹，重放出的每次调模型的输入，要和模型实际收到的逐字相同
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        trajectory = Trajectory(os.path.join(tmp.name, "trajectory.jsonl"))
+        context = Context("mask_every_step", os.path.join(tmp.name, "output"), keep_recent=1)
+        messages = [dict(m) for m in START["messages"]]
+        trajectory.write({**START, "context": context.describe()})
+        seen = []
+        script = [call(n, "2026-10-30T12:00:01+00:00", "2026-10-30T12:00:02+00:00",
+                       args=json.dumps({"command": f"cat f{n}.py"}))["response"] for n in (1, 2, 3)]
+
+        def model(sent, specs, seconds):
+            seen.append(json.loads(json.dumps(sent)))
+            if not script:
+                raise ModelError("failed", "stop")
+            return ModelReply(script.pop(0), {"prompt_tokens": 10, "completion_tokens": 1}, "tool_calls")
+
+        bash = Tool("bash", "run", {"type": "object"},
+                    lambda args: ToolResult(f"Exit code: 0\n{args['command']}\n" + "x\n" * 300, details={"exit_code": 0}))
+        run(model, {"bash": bash}, messages, trajectory, log=lambda text: None, context=context)
+
+        events, _ = read_trajectory(trajectory.path)
+        _, spans, _ = build(events)
+        inputs = [json.loads(attrs(s)["langfuse.observation.input"])["messages"] for s in by_name(spans, "call-model")]
+        self.assertEqual(inputs, seen)
+        self.assertIn("removed to save context", inputs[2][3]["content"])
+
+        edits = by_name(spans, "context-edit")
+        self.assertEqual(len(edits), 2)
+        first = attrs(edits[0])
+        self.assertEqual(first["langfuse.observation.input"],
+                         f"第 3 步调模型之前，把 1 条较早的工具输出换成了一行占位文字，"
+                         f"少发约 {events[[e['type'] for e in events].index('context_edit')]['chars_removed']:,} 字符")
+        self.assertEqual(json.loads(first["langfuse.observation.output"])[0]["调用编号"], "c1")
+        self.assertIn("mask_every_step", json.loads(first["langfuse.observation.metadata.做法"]))
+        third = attrs(by_name(spans, "call-model")[2])
+        self.assertIn("1 条", json.loads(third["langfuse.observation.metadata.被遮蔽的工具输出"]))
+        root = attrs(by_name(spans, "agent-fix")[0])
+        self.assertIn("mask_every_step（每步遮蔽", json.loads(root["langfuse.trace.metadata.上下文做法"]))
+        self.assertIn("keep_recent=1", json.loads(root["langfuse.trace.metadata.上下文做法"]))
+        self.assertIn("遮蔽旧工具输出 2 次共 2 条", json.loads(root["langfuse.observation.output"])["content"])
+
+    def test_rewind_drops_masks_in_the_replay(self):
+        def point(number, step, at):
+            return {"type": "checkpoint", "time": at, "step": step, "number": number, "commit": f"c{number}",
+                    "message_count": 2 + 2 * step, "hint": None}
+
+        edit = {"type": "context_edit", "time": "2026-10-30T12:00:05+00:00", "step": 3, "strategy": "mask_batched",
+                "masked": [{"tool_call_id": "c1", "tool": "bash", "chars": 900, "saved_to": "/o/context/c1.txt"},
+                           {"tool_call_id": "c2", "tool": "bash", "chars": 900, "saved_to": "/o/context/c2.txt"}],
+                "chars_removed": 1500}
+        long = "Exit code: 0\n" + "x\n" * 450
+        events = [START, point(0, 0, "2026-10-30T12:00:00+00:00"),
+                  call(1, "2026-10-30T12:00:01+00:00", "2026-10-30T12:00:02+00:00"),
+                  tool(1, "2026-10-30T12:00:02+00:00", "2026-10-30T12:00:02+00:00", long),
+                  point(1, 1, "2026-10-30T12:00:02+00:00"),
+                  call(2, "2026-10-30T12:00:03+00:00", "2026-10-30T12:00:04+00:00"),
+                  tool(2, "2026-10-30T12:00:04+00:00", "2026-10-30T12:00:04+00:00", long),
+                  edit,
+                  call(3, "2026-10-30T12:00:05+00:00", "2026-10-30T12:00:06+00:00"),
+                  {"type": "rewind", "time": "2026-10-30T12:00:07+00:00", "step": 3, "checkpoint": 1,
+                   "checkpoint_step": 1, "reason": "r", "commit": "c1", "files_match": True, "dropped_messages": 3,
+                   "rewinds_used": 1, "rewinds_left": 2, "message": "You rewound."},
+                  call(4, "2026-10-30T12:00:08+00:00", "2026-10-30T12:00:09+00:00"),
+                  tool(4, "2026-10-30T12:00:09+00:00", "2026-10-30T12:00:09+00:00", long),
+                  call(5, "2026-10-30T12:00:10+00:00", "2026-10-30T12:00:11+00:00")]
+        events[-2]["call_id"] = "c2"  # 回退后的新调用用了被截掉那条的编号
+        events[-3]["response"]["tool_calls"][0]["id"] = "c2"
+        _, spans, _ = build(events)
+        inputs = [json.loads(attrs(s)["langfuse.observation.input"])["messages"] for s in by_name(spans, "call-model")]
+        self.assertIn("removed to save context", inputs[2][3]["content"])
+        self.assertIn("removed to save context", inputs[2][5]["content"])
+        self.assertIn("removed to save context", inputs[3][3]["content"])  # 留下的 c1 仍遮蔽
+        self.assertEqual(inputs[4][-1]["content"], long)  # 新的 c2 不算遮蔽
 
     def test_trajectory_without_run_start_is_rejected(self):
         with self.assertRaises(ValueError):

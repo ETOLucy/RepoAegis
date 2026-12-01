@@ -163,7 +163,8 @@ class Snapshots:
         # agent 用 git add -f 强行加进去的被忽略文件也因此算在里面
         real_index = self._git("rev-parse", "--path-format=absolute", "--git-path", "index").strip()
         if os.path.exists(real_index):
-            shutil.copyfile(real_index, index)
+            # copy2 保留索引文件的修改时间，原因同 submit.py（tests/test_racy_index.py）
+            shutil.copy2(real_index, index)
         self._git("add", "-A", index=index)
         return index
 

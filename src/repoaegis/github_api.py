@@ -43,6 +43,10 @@ class GitHub:
     def post(self, path: str, payload: dict | None = None) -> Response:
         return self._request("POST", path, payload)
 
+    def patch(self, path: str, payload: dict) -> Response:
+        # 收尾和定时对账改开工说明那条评论时用
+        return self._request("PATCH", path, payload)
+
     def delete(self, path: str) -> Response:
         return self._request("DELETE", path)
 

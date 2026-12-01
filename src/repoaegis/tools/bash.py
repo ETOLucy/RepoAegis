@@ -11,6 +11,8 @@
 - 命令结束或超时后，把它启动的进程（同一进程组）一起杀掉，不让后台进程留到下一条命令。
 - 输出超过 1 万字符时只给开头 5000、结尾 5000（照 mini-swe-agent），
   全文留在文件里，把路径告诉模型，要细看再用 grep、sed 去读（照 OpenHands）。
+  这三个数可以由创建者传入（2026-12-01 加）：上下文管理的"源头减小"做法传更小的值，
+  见 repoaegis.context；工具说明里写给模型的数字跟着变。
 
 标准输出和标准错误合在一起，直接写进文件而不是管道：命令留下的后台进程即使还开着输出，
 也不会让这里卡住；输出再多也不会全部读进内存。
@@ -33,11 +35,12 @@ HEAD_CHARS = TAIL_CHARS = 5_000
 READ_ALL_BYTES = 1_000_000
 
 NAME = "bash"
-DESCRIPTION = """Run a bash command in the repository root and return its exit code and output (stdout and stderr combined).
+DESCRIPTION_TEMPLATE = """Run a bash command in the repository root and return its exit code and output (stdout and stderr combined).
 * Each call runs in a new shell: `cd` and `export` do not carry over to the next call. Chain them in one command if needed, e.g. `cd src && pytest`.
 * There is no stdin. Do not run interactive commands.
 * The command is killed after `timeout` seconds (default 120, max 600), together with any processes it started. Background processes are also killed when the command finishes.
-* Output longer than 10000 characters is cut to the first and last 5000; the full output is saved to a file whose path is given, so you can read parts of it with grep or sed -n."""
+* Output longer than {limit} characters is cut to the first {head} and last {tail}; the full output is saved to a file whose path is given, so you can read parts of it with grep or sed -n."""
+DESCRIPTION = DESCRIPTION_TEMPLATE.format(limit=OUTPUT_LIMIT, head=HEAD_CHARS, tail=TAIL_CHARS)
 PARAMETERS = {
     "type": "object",
     "properties": {
@@ -57,18 +60,25 @@ class Bash:
     不会继承本进程的全部环境。
 
     time_left 返回这次运行还剩多少秒，每条命令的超时不超过它；为 None 时不限（单元测试用）。
+
+    output_limit、head_chars、tail_chars：输出超过 output_limit 个字符时，只给开头 head_chars、结尾 tail_chars 个。
     """
 
     def __init__(self, workdir: str, output_dir: str, env: dict[str, str] | None = None,
-                 time_left: Callable[[], float] | None = None):
+                 time_left: Callable[[], float] | None = None, output_limit: int = OUTPUT_LIMIT,
+                 head_chars: int = HEAD_CHARS, tail_chars: int = TAIL_CHARS):
+        if not 0 < head_chars + tail_chars <= output_limit:
+            raise ValueError(f"首尾长度之和要在 1 到 output_limit 之间：{head_chars} + {tail_chars}，上限 {output_limit}")
         self._workdir = workdir
         self._output_dir = output_dir
         self._env = command_env() if env is None else env
         self._time_left = time_left
+        self._limit, self._head, self._tail = output_limit, head_chars, tail_chars
         self._counter = itertools.count(1)
 
     def tool(self) -> Tool:
-        return Tool(NAME, DESCRIPTION, PARAMETERS, self.run)
+        description = DESCRIPTION_TEMPLATE.format(limit=self._limit, head=self._head, tail=self._tail)
+        return Tool(NAME, description, PARAMETERS, self.run)
 
     def run(self, args: dict) -> ToolResult:
         command = args.get("command")
@@ -106,7 +116,7 @@ class Bash:
             _kill_group(process.pid)
             process.wait()
 
-        output, truncated = _read_output(path)
+        output, truncated = _read_output(path, self._limit, self._head, self._tail)
         if not truncated:
             os.remove(path)
         if timed_out and cut_to_time_left:
@@ -117,8 +127,8 @@ class Bash:
         else:
             head = f"Exit code: {process.returncode}"
         if truncated:
-            head += (f"\n[Output was {os.path.getsize(path)} bytes, cut to the first {HEAD_CHARS} and last"
-                     f" {TAIL_CHARS} characters. Full output: {path}]")
+            head += (f"\n[Output was {os.path.getsize(path)} bytes, cut to the first {self._head} and last"
+                     f" {self._tail} characters. Full output: {path}]")
         # 退出码不为 0 不算工具出错：跑测试失败、grep 没搜到都是正常结果，交给模型判断
         details = {"exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
                    "truncated": truncated, "output_path": path if truncated else None}
@@ -132,18 +142,20 @@ def _kill_group(pgid: int) -> None:
         pass  # 组里已经没有进程了
 
 
-def _read_output(path: str) -> tuple[str, bool]:
-    """读命令输出；超过 OUTPUT_LIMIT 个字符时只取首尾。返回 (文字, 是否截断)。"""
+def _read_output(path: str, limit: int = OUTPUT_LIMIT, head_chars: int = HEAD_CHARS,
+                 tail_chars: int = TAIL_CHARS) -> tuple[str, bool]:
+    """读命令输出；超过 limit 个字符时只取首尾。返回 (文字, 是否截断)。"""
     size = os.path.getsize(path)
     with open(path, "rb") as source:
         if size <= READ_ALL_BYTES:
             text = source.read().decode("utf-8", errors="replace")
-            if len(text) <= OUTPUT_LIMIT:
+            if len(text) <= limit:
                 return text, False
-            head, tail = text[:HEAD_CHARS], text[-TAIL_CHARS:]
+            head, tail = text[:head_chars], text[len(text) - tail_chars:]
         else:
             # 一个字符最多 4 个字节，各读这么多一定够；切在字符中间的那一两个字节会变成替换符
-            head = source.read(HEAD_CHARS * 4).decode("utf-8", errors="replace")[:HEAD_CHARS]
-            source.seek(-TAIL_CHARS * 4, os.SEEK_END)
-            tail = source.read().decode("utf-8", errors="replace")[-TAIL_CHARS:]
+            head = source.read(head_chars * 4).decode("utf-8", errors="replace")[:head_chars]
+            source.seek(-tail_chars * 4, os.SEEK_END)
+            tail = source.read().decode("utf-8", errors="replace")
+            tail = tail[len(tail) - tail_chars:]
     return f"{head}\n\n[... middle of output omitted ...]\n\n{tail}", True

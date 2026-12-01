@@ -110,6 +110,16 @@ class AgentTest(unittest.TestCase):
             self.assertIn("+hi", file.read())
         self.assertIn("开工：octo/demo#8", out)
 
+    def test_read_issue_tool_can_be_turned_off(self):
+        # 评测时没有读 issue 的服务：工具不给，第一条消息里也不提它
+        env = dict(self.env, REPOAEGIS_READ_ISSUE="off")
+        del env["ISSUE_SERVICE_URL"]
+        self.run_main(FakeModel(("submit", REPORT), ("submit", REPORT)), env)
+        start = self.events()[0]
+        names = [tool["function"]["name"] for tool in start["tools"]]
+        self.assertNotIn("read_issue_ref", names)
+        self.assertNotIn("read_issue_ref", start["messages"][1]["content"])
+
     def test_run_start_fields(self):
         self.run_main(FakeModel(("submit", REPORT), ("submit", REPORT)))
         start = self.events()[0]
@@ -206,6 +216,44 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(model.reviewed, [])
         self.assertFalse(self.read_output("review.json")["reviewed"])
         self.assertNotIn("review", [e["type"] for e in self.events()])
+
+    def test_context_defaults_to_keep_all(self):
+        self.run_main(FakeModel(("submit", REPORT), ("submit", REPORT)))
+        start = self.events()[0]
+        self.assertEqual(start["context"]["strategy"], "keep_all")
+        bash = next(t for t in start["tools"] if t["function"]["name"] == "bash")
+        self.assertIn("longer than 10000 characters", bash["function"]["description"])
+
+    def test_source_reduction_passes_smaller_limits_to_tools(self):
+        env = {**self.env, "REPOAEGIS_CONTEXT": "source_reduction"}
+        model = FakeModel(("bash", {"command": "seq 3000"}), ("submit", REPORT), ("submit", REPORT))
+        code, out = self.run_main(model, env)
+        self.assertEqual(code, 0)
+        start = self.events()[0]
+        self.assertEqual((start["context"]["strategy"], start["context"]["bash_output_limit"]),
+                         ("source_reduction", 4000))
+        tools = {t["function"]["name"]: t["function"]["description"] for t in start["tools"]}
+        self.assertIn("longer than 4000 characters is cut to the first 2000 and last 2000", tools["bash"])
+        self.assertIn("longer than 6000 characters is cut", tools["str_replace_editor"])
+        self.assertIn("cut to the first 2000 and last 2000 characters", model.seen[1][-1]["content"])
+        self.assertIn("上下文做法 source_reduction", out)
+
+    def test_masking_strategy_reaches_the_loop(self):
+        env = {**self.env, "REPOAEGIS_CONTEXT": "mask_every_step"}
+        calls = [("bash", {"command": f"seq {n} 9999"}) for n in range(12)]
+        model = FakeModel(*calls, ("submit", REPORT), ("submit", REPORT))
+        self.run_main(model, env)
+        edits = [e for e in self.events() if e["type"] == "context_edit"]
+        self.assertEqual(edits[0]["masked"][0]["tool_call_id"], "call-1")
+        self.assertTrue(edits[0]["masked"][0]["saved_to"].startswith(os.path.join(self.output, "context")))
+        self.assertIn("removed to save context", model.seen[-1][3]["content"])
+        self.assertEqual(self.events()[-1]["outcome"], "no_change")
+
+    def test_unknown_context_strategy_exits_1(self):
+        code, out = self.run_main(FakeModel(), {**self.env, "REPOAEGIS_CONTEXT": "mask"})
+        self.assertEqual(code, 1)
+        self.assertIn("REPOAEGIS_CONTEXT 只能是", out)
+        self.assertFalse(os.path.exists(os.path.join(self.output, "trajectory.jsonl")))
 
     def test_missing_input_exits_1_without_trajectory(self):
         env = dict(self.env)

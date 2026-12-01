@@ -15,7 +15,8 @@
 轨迹文件（主循环按这个写）：放在 agent 输出目录（OUTPUT_DIR）下，名叫 trajectory.jsonl，随 agent-output
 产物传给收尾作业。每行一个 JSON 对象，type 区分种类，时间都是带时区的 ISO 8601 字符串。
 - run_start：time、repo、issue、issue_url、labeled_by、labeled_at、run_url、base_commit、version、model、
-  model_parameters、limits（一句话）、messages（开头的系统提示和任务）、tools（发给模型的工具定义）
+  model_parameters、limits（一句话）、context（上下文管理的做法和参数，见 repoaegis.context 的 Context.describe；
+  旧轨迹没有）、messages（开头的系统提示和任务）、tools（发给模型的工具定义）
 - model_call：step、start、end、可选 first_token（开始出字的时间）、response（模型回的 assistant 消息，
   含 tool_calls 和 reasoning_content）、usage（接口原样返回的用量）、finish_reason、retries；
   调用失败时没有 response，error 写原因
@@ -33,6 +34,11 @@
   response（审查者回的消息，调用失败时为 null）、usage、finish_reason、retries、verdict（approve 或 revise）、
   findings（每条 file、problem、suggestion）、error（审查出错的原因，没出错为 null）、patch_truncated、
   sent_back（是否打回给 agent）、message（打回时追加给 agent 的 user 消息，没打回为 null）
+- context_edit：上下文管理（repoaegis.context）在某一步调模型之前，把较早的工具输出换成了占位文字。
+  只在真正新遮蔽时写；之后每一步沿用同样的遮蔽，不再重复写。time、step（遮蔽后紧接着的那次调模型是第几步）、
+  strategy（mask_every_step 或 mask_batched）、masked（每条：tool_call_id、tool（工具名）、chars（原文字符数）、
+  saved_to（原文存放的文件））、chars_removed（这次少发的字符数：原文减去占位文字）。
+  完整对话和轨迹里仍是原文；被回退截掉的消息上的遮蔽随之作废
 - note：time、text、可选 level（WARNING 或 ERROR），例如达到上限
 - delivery：name、start、end、ok、result（一句话）、可选 url
 - run_end：time、outcome（见 OUTCOMES）、reason、report（给人看的结论）
@@ -50,6 +56,8 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+
+from repoaegis.context import STRATEGIES, render
 
 TRACE_NAME = "agent-fix"
 DEFAULT_BASE_URL = "https://cloud.langfuse.com"  # 和 langfuse 库的默认地址一致（欧盟区）
@@ -277,9 +285,13 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
     reviewed = f"、审查 {len(reviews)} 次" if reviews else ""
     rewinds = sum(1 for e in events if e.get("type") == "rewind")
     rewound = f"、回退 {rewinds} 次（被丢弃的步骤也算在上面的次数里）" if rewinds else ""
+    edits = [e for e in events if e.get("type") == "context_edit"]
+    edited = (f"、遮蔽旧工具输出 {len(edits)} 次共 {sum(len(e.get('masked') or []) for e in edits)} 条"
+              if edits else "")
     summary = (f"结局：{label}。{end.get('reason') or ''}\n\n{end.get('report') or ''}\n\n"
-               f"共调用模型 {len(model_calls)} 次、工具 {len(tool_calls)} 次（其中 {tool_errors} 次出错）{reviewed}{rewound}，"
-               f"token 合计 {total_tokens}，用时 {seconds:.0f} 秒。").strip()
+               f"共调用模型 {len(model_calls)} 次、工具 {len(tool_calls)} 次（其中 {tool_errors} 次出错）"
+               f"{reviewed}{rewound}{edited}，token 合计 {total_tokens}，用时 {seconds:.0f} 秒。").strip()
+    context = start.get("context") or {}
     root = builder.add(
         TRACE_NAME, "agent", start["time"], end["time"], None,
         input=[{"role": "user", "content": task}] if task else None,
@@ -291,6 +303,7 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
             "打标签时间": start.get("labeled_at"), "Actions 运行": start.get("run_url"),
             "起点提交": start.get("base_commit"), "RepoAegis 版本": start.get("version"),
             "模型": start.get("model"), "上限": start.get("limits"),
+            "上下文做法": _context_label(context) if context else None,
             "结局": f"{outcome}（{label}）", "结局说明": end.get("reason"),
         }.items() if v is not None},
     )
@@ -298,6 +311,8 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
     deliveries = []
     # 每个回退点存下时：重放出来的对话、那时 span 列表有多长。回退时据此把对话退回去、把之后的步骤收进"丢弃"组
     points: dict[int, tuple[list, int]] = {}
+    # 上下文管理遮蔽了的工具输出：调用编号 → 原文存放路径。重放出的对话是完整原文，显示调模型的输入时换成占位文字
+    masked: dict[str, str] = {}
     for event in events:
         kind = event.get("type")
         if kind == "model_call":
@@ -311,11 +326,15 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
                 extra["langfuse.observation.usage_details"] = _json(usage_details(event.get("usage")))
             if event.get("first_token"):
                 extra["langfuse.observation.completion_start_time"] = _json(event["first_token"])
+            positions = {i: masked[m["tool_call_id"]] for i, m in enumerate(messages)
+                         if m.get("role") == "tool" and m.get("tool_call_id") in masked}
             builder.add(
                 "call-model", "generation", event["start"], event["end"], root,
-                input={"messages": messages, "tools": start.get("tools") or []}, output=response,
+                input={"messages": render(messages, positions), "tools": start.get("tools") or []}, output=response,
                 metadata={"第几步": event.get("step"), "结束原因": explain_finish(event.get("finish_reason")),
-                          "重试次数": event.get("retries")},
+                          "重试次数": event.get("retries"),
+                          "被遮蔽的工具输出": (f"{len(positions)} 条，输入里显示的是模型实际收到的占位文字，"
+                                        "原文见之前的 context-edit 步骤和对应的工具步骤") if positions else None},
                 level="ERROR" if event.get("error") else None,
                 status=f"调用模型失败：{event['error']}" if event.get("error") else None, extra=extra,
             )
@@ -372,7 +391,14 @@ def build(events: list[dict], environment: str | None = None) -> tuple[str, list
                 _add_discarded(builder, root, event, first)
                 messages = saved_messages
             messages = messages + [{"role": "user", "content": event.get("message") or ""}]
+            # 被截掉的消息上的遮蔽作废，和主循环一致
+            kept = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+            masked = {call_id: path for call_id, path in masked.items() if call_id in kept}
             _add_rewind(builder, root, event)
+        elif kind == "context_edit":
+            for item in event.get("masked") or []:
+                masked[item.get("tool_call_id")] = item.get("saved_to") or ""
+            _add_context_edit(builder, root, event)
         elif kind == "note":
             builder.add("note", "event", event["time"], event["time"], root, input=event.get("text"),
                         level=event.get("level"), status=event.get("text") if event.get("level") else None)
@@ -435,6 +461,29 @@ def _add_review(builder: _Builder, root: str, start: dict, event: dict) -> None:
         level="WARNING" if error else None,
         status=f"审查出错，按通过算：{error}" if error else None, extra=extra,
     )
+
+
+def _context_label(context: dict) -> str:
+    """run_start 里的 context → 一句人话：做法和参数。"""
+    strategy = context.get("strategy")
+    params = "，".join(f"{key}={value}" for key, value in context.items() if key not in ("strategy", "description"))
+    return f"{strategy}（{STRATEGIES.get(strategy, context.get('description') or '未知做法')}）" + (
+        f"；参数：{params}" if params else "")
+
+
+def _add_context_edit(builder: _Builder, root: str, event: dict) -> None:
+    items = event.get("masked") or []
+    step = event.get("step")
+    text = (f"第 {step} 步调模型之前，把 {len(items)} 条较早的工具输出换成了一行占位文字，"
+            f"少发约 {event.get('chars_removed') or 0:,} 字符")
+    explain = ("上下文管理：发给模型的对话里，这些工具输出只留一行占位（工具名、参数、退出码、行数、原文路径），"
+               "原文存进了输出目录下的文件，agent 需要时可以自己读。完整对话和轨迹里仍是原文；"
+               "之后每一步沿用同样的遮蔽，发出去的开头不变，缓存才能重新命中")
+    builder.add("context-edit", "event", event["time"], event["time"], root, input=text,
+                output=[{"调用编号": item.get("tool_call_id"), "工具": item.get("tool"), "原文字符数": item.get("chars"),
+                         "原文存放位置": item.get("saved_to")} for item in items],
+                metadata={"说明": explain, "做法": f"{event.get('strategy')}（{STRATEGIES.get(event.get('strategy'), '未知做法')}）",
+                          "第几步": step, "遮蔽了几条": len(items), "少发的字符数": event.get("chars_removed")})
 
 
 def _add_checkpoint(builder: _Builder, root: str, event: dict) -> None:

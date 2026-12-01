@@ -147,7 +147,9 @@ class Submit:
             # 从 agent 的暂存区复制一份，git 能沿用里面记下的文件状态，不用把每个文件重新算一遍
             real_index = self._git("rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
             if os.path.exists(real_index):
-                shutil.copyfile(real_index, index)
+                # copy2 连修改时间一起复制：git 靠索引文件的时间识别"同一秒里改过"的文件（racy git），
+                # 用 copyfile 时间变成现在，同一秒里改成同样大小的文件会被当成没改（tests/test_racy_index.py）
+                shutil.copy2(real_index, index)
             else:
                 self._git("read-tree", self._base, index=index)
             self._git("add", "--all", index=index)

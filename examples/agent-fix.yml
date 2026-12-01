@@ -1,4 +1,9 @@
 # 放进要处理 issue 的仓库：.github/workflows/agent-fix.yml，并合进默认分支。
+#
+# 开 PR 前要在仓库的 Settings → Actions → General → Workflow permissions 里勾上
+# "Allow GitHub Actions to create and approve pull requests"：RepoAegis 用工作流自带的令牌（GITHUB_TOKEN）开草稿 PR，
+# 不勾就开不出来。用这个令牌推上去的分支不会触发仓库自己的 CI，要跑 CI，审 PR 的人手动触发或推一个提交。
+# RepoAegis 只开草稿 PR；据说免费套餐的私有仓库不支持草稿 PR（待实测），那样会开不出来，不会退而开普通 PR。
 name: RepoAegis
 
 on:
@@ -6,22 +11,27 @@ on:
     # 只订阅打标签；新建、编辑、撤标签、关闭等都不会产生运行。
     # 有写权限的人给 issue 打上 agent-fix 就处理一次，开工时 RepoAegis 会摘掉标签；要停就在 Actions 页面取消运行。
     types: [labeled]
+  # 定时对账：每 6 小时查一次，把停在"正在处理"、运行早已结束的说明改成"没有正常结束，请重新打标签"。
+  # 不要可以删掉这两行。GitHub 只在默认分支上跑定时任务；公开仓库 60 天没有动静会自动停掉定时任务
+  schedule:
+    - cron: "17 */6 * * *"
 
 # 顶层不给任何权限，只给下面这个作业；RepoAegis 里的每个作业再从中各取所需
 permissions: {}
 
 jobs:
   repoaegis:
-    # 只有打上 agent-fix 才进下面的并发组，别的标签不用排队
-    if: github.event.label.name == 'agent-fix'
-    # 同一个 issue 的运行排队，一个跑完再跑下一个，互相不取消
+    # 只有打上 agent-fix（或定时对账）才进下面的并发组，别的标签不用排队
+    if: github.event_name == 'schedule' || github.event.label.name == 'agent-fix'
+    # 同一个 issue 的运行排队，一个跑完再跑下一个，互相不取消；定时对账单独一组
     concurrency:
-      group: agent-fix-issue-${{ github.event.issue.number }}
+      group: agent-fix-issue-${{ github.event.issue.number || 'reconcile' }}
       queue: max
     permissions:
-      issues: write    # 留言、摘标签
-      contents: read   # 克隆本仓库
-      pull-requests: read  # agent 运行中按编号读 issue，编号是 PR 时查得出它是 PR
+      issues: write         # 留言、摘标签、收尾时更新说明
+      contents: write       # 克隆本仓库；发布时推新分支（只有发布作业拿写权限）
+      pull-requests: write  # 开草稿 PR（只有发布作业拿写权限）；agent 运行中按编号读 issue 时查得出它是 PR
+      actions: read         # 定时对账查运行有没有结束
     uses: ETOLucy/RepoAegis/.github/workflows/agent-fix.yml@main
     # 可选：在 Langfuse 网页上回看每次运行的完整过程。不用就删掉 with: 这两行和 secrets: 里两个 LANGFUSE_ 开头的。
     # 先在仓库的 Settings → Secrets and variables → Actions 里加两个 secret 和一个变量。

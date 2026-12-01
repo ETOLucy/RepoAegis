@@ -134,6 +134,22 @@ class BashTest(unittest.TestCase):
         self.assertIn("Output was 3000004 bytes", result.text)
         self.assertTrue(result.text.endswith("x" * 4996 + "END\n"))
 
+    def test_smaller_limits_from_the_creator(self):
+        # 上下文管理的"源头减小"做法传更小的阈值；工具说明里的数字跟着变，截掉的全文照样存文件
+        bash = Bash(self.workdir, self.output_dir, env={"PATH": os.environ["PATH"]}, output_limit=40,
+                    head_chars=10, tail_chars=5)
+        self.assertIn("longer than 40 characters is cut to the first 10 and last 5",
+                      bash.tool().spec()["function"]["description"])
+        result = bash.run({"command": "printf 'A%.0s' $(seq 30); printf 'B%.0s' $(seq 30)"})
+        self.assertIn("cut to the first 10 and last 5 characters", result.text)
+        self.assertTrue(result.text.endswith("A" * 10 + "\n\n[... middle of output omitted ...]\n\n" + "B" * 5))
+        with open(result.details["output_path"]) as full:
+            self.assertEqual(full.read(), "A" * 30 + "B" * 30)
+        self.assertIn("longer than 10000 characters is cut to the first 5000 and last 5000",
+                      self.bash.tool().spec()["function"]["description"])
+        with self.assertRaises(ValueError):
+            Bash(self.workdir, self.output_dir, env={}, output_limit=10, head_chars=8, tail_chars=8)
+
     def test_short_output_leaves_no_file(self):
         self.run_command("echo short")
         self.assertEqual(os.listdir(self.output_dir), [])

@@ -282,6 +282,10 @@ class ModelTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"REPOAEGIS_MODEL": "deepseek-v4-pro", "OPENAI_API_KEY": "k"}, clear=True):
             model = DeepSeek.from_env()
         self.assertEqual((model.url.hostname, model.model), ("api.deepseek.com", "deepseek-v4-pro"))
+        self.assertEqual(model.parameters()["reasoning_effort"], "high")
+        with mock.patch.dict("os.environ", {"REPOAEGIS_REASONING_EFFORT": "medium", "OPENAI_API_KEY": "k"}, clear=True):
+            model = DeepSeek.from_env()
+        self.assertEqual(model.parameters()["reasoning_effort"], "medium")
         with mock.patch.dict("os.environ", {}, clear=True), self.assertRaises(ValueError):
             DeepSeek.from_env()
 

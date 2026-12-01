@@ -9,6 +9,8 @@
 - Python 文件改完用 flake8 查几条规则（照 SWE-agent），这次修改新增了错误就撤回，把错误和原文交给模型。
 - 只改 UTF-8 文本文件；二进制文件和超过 10 MB 的文件不看也不改；不是 UTF-8 的能看（坏字节换成替换符）不能改。
 - 新建时文件已存在、父目录不存在都报错，不覆盖、不自动建目录（照 SWE-agent）。
+- 查看（文件和目录）超过 MAX_VIEW_CHARS 就截断。这个上限可以由创建者传入（2026-12-01 加）：
+  上下文管理的"源头减小"做法传更小的值，见 repoaegis.context；工具说明和截断提示里的数字跟着变。
 """
 
 import hashlib
@@ -28,15 +30,16 @@ LINT_SELECT = "F821,F822,F831,E111,E112,E113,E999,E902"
 COMMANDS = ("view", "create", "str_replace", "insert")
 
 NAME = "str_replace_editor"
-DESCRIPTION = """View, create and edit files in the repository.
+DESCRIPTION_TEMPLATE = """View, create and edit files in the repository.
 * Paths must be absolute and inside the repository. Files under .git/ and .github/ can be viewed but not changed.
-* `view` on a file shows it with line numbers, like `cat -n`. Use `view_range` [start, end] to see part of it; end -1 means to the end of the file. Output longer than 16000 characters is cut, so find line numbers with `grep -n` first. `view` on a directory lists files and directories up to 2 levels deep, excluding hidden items.
+* `view` on a file shows it with line numbers, like `cat -n`. Use `view_range` [start, end] to see part of it; end -1 means to the end of the file. Output longer than {max_view} characters is cut, so find line numbers with `grep -n` first. `view` on a directory lists files and directories up to 2 levels deep, excluding hidden items.
 * You must `view` a file before using `str_replace` or `insert` on it, and view it again if anything other than this tool (e.g. a bash command) changed it since. Reading a file with bash does not count.
 * `str_replace` replaces `old_str` with `new_str`. `old_str` must match exactly one place in the file, including whitespace and indentation; include enough surrounding lines to make it unique. An empty `new_str` deletes `old_str`.
 * `insert` inserts `new_str` after line `insert_line` (0 inserts at the beginning of the file).
 * `create` creates a new file with `file_text`. It fails if the file already exists or its parent directory does not exist (create the directory with `mkdir -p` first).
 * After each change to a Python file, flake8 checks for syntax errors, indentation errors and undefined names. If the change introduces new ones, it is not applied and the errors are shown.
 * Only UTF-8 text files up to 10 MB can be changed. To undo changes, use git in bash (e.g. `git diff`, `git checkout -- <file>`)."""
+DESCRIPTION = DESCRIPTION_TEMPLATE.format(max_view=MAX_VIEW_CHARS)
 PARAMETERS = {
     "type": "object",
     "properties": {
@@ -87,16 +90,22 @@ class _Refused(Exception):
 
 
 class Editor:
-    """在 workdir（仓库根目录）里看文件、改文件。lint 默认用 flake8，测试时可以换掉。"""
+    """在 workdir（仓库根目录）里看文件、改文件。lint 默认用 flake8，测试时可以换掉。
 
-    def __init__(self, workdir: str, lint=flake8):
+    max_view_chars：查看文件或目录时最多给多少字符。
+    """
+
+    def __init__(self, workdir: str, lint=flake8, max_view_chars: int = MAX_VIEW_CHARS):
+        if max_view_chars < 1:
+            raise ValueError(f"max_view_chars 至少是 1，收到 {max_view_chars}")
         self._root = os.path.realpath(workdir)
         self._lint = lint
+        self._max_view = max_view_chars
         # 真实路径 → 最近一次用 view 看过、或本工具改完后的内容哈希
         self._seen: dict[str, str] = {}
 
     def tool(self) -> Tool:
-        return Tool(NAME, DESCRIPTION, PARAMETERS, self.run)
+        return Tool(NAME, DESCRIPTION_TEMPLATE.format(max_view=self._max_view), PARAMETERS, self.run)
 
     def run(self, args: dict) -> ToolResult:
         command = args.get("command")
@@ -160,9 +169,9 @@ class Editor:
             start, end, clamp_note = _check_view_range(view_range, len(lines))
             note += clamp_note
         numbered = _numbered(lines[start - 1:end], start)
-        if len(numbered) > MAX_VIEW_CHARS:
-            numbered = (numbered[:MAX_VIEW_CHARS] + "\n[Output cut at 16000 characters. Find the line numbers you need"
-                        " with `grep -n` in bash, then view them with `view_range`.]")
+        if len(numbered) > self._max_view:
+            numbered = (numbered[:self._max_view] + f"\n[Output cut at {self._max_view} characters. Find the line"
+                        " numbers you need with `grep -n` in bash, then view them with `view_range`.]")
         return f"{note}Here is {path}, lines {start}-{end} of {len(lines)}, with line numbers:\n{numbered}"
 
     def _list_dir(self, path: str) -> str:
@@ -183,8 +192,9 @@ class Editor:
             else:
                 entries.append(full + ("/" if os.path.isdir(full) else ""))
         listing = "\n".join(entries)
-        if len(listing) > MAX_VIEW_CHARS:
-            listing = listing[:MAX_VIEW_CHARS] + "\n[Output cut at 16000 characters. Use `ls` in bash to look at large directories.]"
+        if len(listing) > self._max_view:
+            listing = (listing[:self._max_view] + f"\n[Output cut at {self._max_view} characters."
+                       " Use `ls` in bash to look at large directories.]")
         text = f"Files and directories up to 2 levels deep in {path}, excluding hidden items:\n{listing}"
         if hidden:
             text += f"\n{hidden} hidden item(s) directly in {path} are not shown; use `ls -a` in bash to see them."

@@ -1,0 +1,47 @@
+# mini-swe-agent 基线的配置：同一个模型、同一批题、同一套 Apptainer 环境，和 RepoAegis 对比用。
+# 依据：docs/调研/评测设计.md 第六节。这一轮只写配置，没有跑过；下面标"待验证"的键名和取值，
+# 正式跑之前先对照 mini-swe-agent v2.4.6 的源码核一遍，再用 1 道题试跑确认。
+#
+# 固定版本（不要用最新版，换版本就换了基线）：
+#   pip install mini-swe-agent==2.4.6
+#
+# 用法：叠加在官方的 swebench.yaml 之上。一旦加了 -c，默认配置不再自动加载，所以官方那份也要显式写上：
+#   MSWEA_GLOBAL_COST_LIMIT=<整个实验的美元上限> \
+#   mini-extra swebench --subset <清单里的数据集名> --split dev \
+#     -c swebench.yaml -c src/repoaegis/evaluation/mini_deepseek.yaml -o <输出目录>
+# 只跑我们清单里的题：用 --filter 写题号的正则（待验证参数名），题号从 manifest.json 的 instances 取。
+#
+# 钥匙：mini 经 litellm 直接调 DeepSeek，钥匙在 mini 进程的环境变量 DEEPSEEK_API_KEY 里。
+# mini 的 agent 进程跑在宿主机上，只有命令在沙箱里执行，所以钥匙不在沙箱里；但和我们"agent 程序也在沙箱里"
+# 的结构不同，这一点在报告里要写明。
+
+model:
+  # litellm 的写法是 "提供方/模型名"。litellm 认不认 deepseek-flash 这个名字、按什么价算钱，待验证
+  model_name: "deepseek/deepseek-flash"
+  model_kwargs:
+    # 必须是 false：默认 true 时 litellm 会悄悄丢掉它不认识的参数，违反"记录实际生效的参数"这条规则
+    # （docs/调研/评测设计.md 第六节）。设成 false 后，不支持的参数会直接报错，能看见
+    drop_params: false
+    # 思考模式，和 RepoAegis 的 model.py 一致：thinking enabled、思考强度 high
+    reasoning_effort: "high"
+    extra_body:
+      thinking:
+        type: "enabled"
+    # 不设 temperature：Miller 原文不建议为了降低方差去调温度，RepoAegis 也没设
+  # litellm 不知道 DeepSeek 新模型的价格时，mini 算花费会出错。实际花费以我们按价目表重算的为准，
+  # 这里的 cost_limit 只是兜底。忽略算价错误的写法（MSWEA_COST_TRACKING=ignore_errors）待验证
+
+environment:
+  # mini 的 singularity 环境：每题从 SWE-bench 镜像新建一个环境，用完删掉；程序名换成 apptainer
+  environment_class: "singularity"
+  executable: "apptainer"
+  # 默认参数是 --contain --cleanenv --fakeroot，和 RepoAegis 评测用的一致（我们另加了 --pid、--writable、--no-home）
+
+agent:
+  # 步数和花费上限照官方 swebench.yaml：250 步、3 美元（默认配置是都不限，0 表示不限）。
+  # RepoAegis 的上限是 60 分钟加 2000 万 token，不设步数上限。两边要按同一个口径对齐，口径待用户定
+  # （调研报告第九节第 5 条），推荐按 token 或美元，不按时间：
+  #   按美元对齐：把 cost_limit 改成 RepoAegis 单次运行到 token 上限时按价目表算出的花费；
+  #   按 token 对齐：mini 没有 token 上限，只能用 cost_limit 按价目表换算，或事后剔掉超出的运行。
+  step_limit: 250
+  cost_limit: 3.0

@@ -121,6 +121,23 @@ class EditorTest(unittest.TestCase):
         self.assertIn("[Output cut at 16000 characters", text)
         self.assertLess(len(text), MAX_VIEW_CHARS + 500)
 
+    def test_smaller_view_limit_from_the_creator(self):
+        # 上下文管理的"源头减小"做法传更小的上限；工具说明和截断提示里的数字跟着变
+        editor = Editor(self.root, lint=fake_lint, max_view_chars=500)
+        self.assertIn("Output longer than 500 characters is cut", editor.tool().spec()["function"]["description"])
+        self.assertIn("Output longer than 16000 characters is cut",
+                      self.editor.tool().spec()["function"]["description"])
+        self.write("big.txt", ("y" * 100 + "\n") * 30)
+        text = editor.run({"command": "view", "path": self.path("big.txt")}).text
+        self.assertIn("[Output cut at 500 characters", text)
+        self.assertLess(len(text), 500 + 300)
+        for name in range(40):
+            self.write(f"dir/file-{name:02}-{'z' * 20}.txt", "")
+        listing = editor.run({"command": "view", "path": self.path("dir")}).text
+        self.assertIn("[Output cut at 500 characters. Use `ls`", listing)
+        with self.assertRaises(ValueError):
+            Editor(self.root, max_view_chars=0)
+
     def test_view_directory_two_levels_without_hidden(self):
         self.write("src/pkg/deep/x.py", "")
         self.write("src/main.py", "")

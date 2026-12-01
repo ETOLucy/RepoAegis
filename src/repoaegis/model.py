@@ -96,8 +96,11 @@ class DeepSeek:
 
     @classmethod
     def from_env(cls, log: Callable[[str], None] | None = None) -> "DeepSeek":
+        # 模型名和思考强度都能用环境变量换，评测时用来比较配置；不设就用上面的默认值。
+        # 思考强度原样发给接口，接口认不认这个值由它回答（轨迹里记的是实际发出去的值）
         return cls(os.environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL, os.environ.get("OPENAI_API_KEY", ""),
-                   model=os.environ.get("REPOAEGIS_MODEL") or MODEL, log=log)
+                   model=os.environ.get("REPOAEGIS_MODEL") or MODEL,
+                   effort=os.environ.get("REPOAEGIS_REASONING_EFFORT") or REASONING_EFFORT, log=log)
 
     def parameters(self) -> dict:
         """写进轨迹 run_start 的 model_parameters：请求里除了对话和工具以外的设置。"""

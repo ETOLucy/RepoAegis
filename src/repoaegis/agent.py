@@ -10,6 +10,8 @@
   被截断命令的完整输出都放这里
 - ISSUE_SERVICE_URL：读 issue 服务的地址，read_issue_ref 用
 - GITHUB_REPOSITORY、GITHUB_SERVER_URL、GITHUB_RUN_ID、REPOAEGIS_VERSION：只用来写轨迹开头（2026-11-03 定）
+- REPOAEGIS_CONTEXT：上下文管理用哪种做法（见 repoaegis.context），可以不给，默认 keep_all（全保留）；
+  值不认识就不开工，免得对比实验悄悄跑成了别的做法
 - 模型的地址和 key 由 DeepSeek.from_env 自己读
 
 当前目录就是要修的仓库（工作流里 --container-workdir 指定）。
@@ -20,7 +22,7 @@
 一次启动走的路：
 
   第 1 步  读输入，查开工时的提交。                           read_inputs
-  第 2 步  准备模型、五个工具、回退点；读按仓库记忆，拼开头两条消息。 main、memory.load_memory
+  第 2 步  准备模型、上下文做法、五个工具、回退点；读按仓库记忆，拼开头两条消息。 main、memory.load_memory
   第 3 步  写轨迹第一行 run_start。                           run_start_event
   第 4 步  交给主循环，跑到结束；交卷后由审查者审一次。          loop.run、review.Reviewer
   第 5 步  提炼这次运行的仓库经验，写成建议交给人审。           memory.propose_memory
@@ -31,6 +33,9 @@
 运行中的回退点（2026-12-01 定，见 repoaegis.snapshots、repoaegis.tools.rewind）：回退点和 rewind 工具共用
 一个 Snapshots；每个点顺带记下 submit 的待确认补丁，退回时放回去，对话和 submit 的状态才对得上
 （例如退回到第一次调用 submit 之前，复查清单已经从对话里截掉，就该重新走两次调用）。
+
+上下文管理（2026-12-01 定，见 repoaegis.context）：按 REPOAEGIS_CONTEXT 选做法。source_reduction 在这里把
+更小的截断阈值传给 bash 和编辑器；两种遮蔽做法交给主循环，每次调模型之前转换。所用做法和参数记进 run_start。
 """
 
 import json
@@ -40,10 +45,12 @@ import sys
 import time
 from dataclasses import dataclass
 
+from repoaegis.context import Context
 from repoaegis.first_message import first_messages
 from repoaegis.loop import AfterSubmit, Limits, Trajectory, now, run
 from repoaegis.memory import load_memory, propose_memory
 from repoaegis.model import DeepSeek
+from repoaegis.output_check import submit_hints
 from repoaegis.review import Reviewer
 from repoaegis.snapshots import Snapshots
 from repoaegis.tools.bash import Bash
@@ -90,13 +97,10 @@ def read_inputs(env=os.environ, workdir: str | None = None) -> Inputs:
                   env.get("REPOAEGIS_VERSION", ""))
 
 
-def no_check(patch: bytes, report: dict) -> list[str]:
-    # 产出检查的规则 2026-11-03 已定（docs/安全设计.md"发布前检查产出"），还没写成代码；写好后换成它
-    return []
-
-
-def run_start_event(inputs: Inputs, model: DeepSeek, limits: Limits, messages: list[dict], tools: dict) -> dict:
+def run_start_event(inputs: Inputs, model: DeepSeek, limits: Limits, messages: list[dict], tools: dict,
+                    context: Context | None = None) -> dict:
     """轨迹第一行，字段见 repoaegis.langfuse_upload 的说明。"""
+    context = context or Context()
     site = f"{inputs.server_url}/{inputs.repo}"
     issue = inputs.content["issue"]
     return {"type": "run_start", "time": now(), "repo": inputs.repo, "issue": issue,
@@ -104,7 +108,8 @@ def run_start_event(inputs: Inputs, model: DeepSeek, limits: Limits, messages: l
             "labeled_at": inputs.snapshot.get("labeled_at"),
             "run_url": f"{site}/actions/runs/{inputs.run_id}" if inputs.run_id else None,
             "base_commit": inputs.base_commit, "version": inputs.version, "model": model.model,
-            "model_parameters": model.parameters(), "limits": limits.describe(), "messages": list(messages),
+            "model_parameters": model.parameters(), "limits": limits.describe(), "context": context.describe(),
+            "messages": list(messages),
             "tools": [tool.spec() for tool in tools.values()]}
 
 
@@ -116,33 +121,41 @@ def main(env=os.environ, workdir: str | None = None, model=None) -> int:
         if model is None:
             model = DeepSeek.from_env(log=log)
         limits = Limits()
+        context = Context.from_env(env, inputs.output_dir)
         # bash 每条命令的超时不超过这次运行剩下的时间（2026-11-03 定）；和主循环开始计时差几毫秒，不影响
         deadline = time.monotonic() + limits.seconds
 
         def time_left() -> float:
             return deadline - time.monotonic()
 
-        submit = Submit(inputs.workdir, inputs.base_commit, inputs.output_dir, no_check)
+        # 交卷第一次调用时先用产出检查的规则查一遍，提醒 agent 趁早改；发布前 check 作业还会再查（以那边为准）
+        submit = Submit(inputs.workdir, inputs.base_commit, inputs.output_dir,
+                        submit_hints(inputs.workdir, inputs.base_commit))
         # submit 没有公开读写"待确认补丁"的方法（submit.py 不在这次改动范围里），先直接读写它的属性
         checkpoints = Snapshots(inputs.workdir, remember=lambda: submit._pending,
                                 restore=lambda pending: setattr(submit, "_pending", pending))
+        # 评测时没有读 issue 的服务（题目只有一篇 issue），用 REPOAEGIS_READ_ISSUE=off 去掉这个工具，
+        # 免得工具说明白占 token、agent 白调；Actions 上不设，照常带着
+        read_issues = env.get("REPOAEGIS_READ_ISSUE", "on") != "off"
         tools = {tool.name: tool for tool in (
-            Bash(inputs.workdir, os.path.join(inputs.output_dir, BASH_OUTPUT_DIR), time_left=time_left).tool(),
-            Editor(inputs.workdir).tool(),
-            ReadIssueRef.from_env(inputs.content, env).tool(),
+            Bash(inputs.workdir, os.path.join(inputs.output_dir, BASH_OUTPUT_DIR), time_left=time_left,
+                 **context.bash_options()).tool(),
+            Editor(inputs.workdir, **context.editor_options()).tool(),
+            *([ReadIssueRef.from_env(inputs.content, env).tool()] if read_issues else []),
             submit.tool(),
             Rewind(checkpoints, time_left=time_left).tool(),
         )}
         # 按仓库记忆在开工时读一次、核对一次，第一条消息和运行结束后的提炼共用这一份：
         # agent 运行中可能改了工作区里的记忆文件（load_memory 不抛异常，读不了就当没有）
         memory = load_memory(inputs.workdir, log)
-        messages = first_messages(inputs.content, inputs.repo, inputs.workdir, inputs.base_commit, memory=memory)
+        messages = first_messages(inputs.content, inputs.repo, inputs.workdir, inputs.base_commit, memory=memory,
+                                  read_issues=read_issues)
     except Exception as exc:
         log(f"::error::agent 没能开工：{type(exc).__name__}: {exc}")
         return 1
 
     trajectory = Trajectory(os.path.join(inputs.output_dir, TRAJECTORY_FILE))
-    trajectory.write(run_start_event(inputs, model, limits, messages, tools))
+    trajectory.write(run_start_event(inputs, model, limits, messages, tools, context))
     reviewer = Reviewer(model, inputs.content, inputs.output_dir, trajectory, log)
 
     def on_submit(details: dict, seconds_left: float) -> AfterSubmit:
@@ -153,8 +166,10 @@ def main(env=os.environ, workdir: str | None = None, model=None) -> int:
             submit.submitted = False
         return after
 
-    log(f"开工：{inputs.repo}#{inputs.content['issue']}，起点提交 {inputs.base_commit[:12]}")
-    run(model, tools, messages, trajectory, limits, log=log, on_submit=on_submit, checkpoints=checkpoints)
+    log(f"开工：{inputs.repo}#{inputs.content['issue']}，起点提交 {inputs.base_commit[:12]}，"
+        f"上下文做法 {context.strategy}")
+    run(model, tools, messages, trajectory, limits, log=log, on_submit=on_submit, checkpoints=checkpoints,
+        context=context)
 
     # 运行结束后另起一次调用，从这次实际跑过的命令里提炼仓库经验，写成建议交给人审（docs/记忆.md）。
     # 不管结局如何都提炼；它不抛异常，出错只记日志，不影响这次运行的结局。
