@@ -134,19 +134,20 @@ jobs:
         with:
           name: repoaegis-input
           path: ${{ github.workspace }}/agent-io/input
-      # 官方安装步骤偶尔失败：它检查 gh 的那句管道有时序问题，会把合格的 gh 误判为不合格
-      # （见 docs/调研/AWF沙箱实测.md "两个坑"），失败就再装一次
+      # AWF 用 v0.29.1：v0.29.0 的安装步骤检查 gh 的那句管道有时序问题，会把合格的 gh 误判为不合格
+      # （见 docs/调研/AWF沙箱实测.md "两个坑"；我们报的 github/gh-aw-firewall#10840，v0.29.1 修复）。
+      # 2026-12-01 实跑（运行 46669632650）v0.29.0 装了两次都撞上，所以升级。失败再装一次仍留着，兜网络之类的偶发问题
       - id: awf
         continue-on-error: true
-        uses: github/gh-aw-firewall@b8eaea207ed8c217256096c10485077aad5ff6cc  # v0.29.0
+        uses: github/gh-aw-firewall@0df0f10c2663b0a64d15873a820ab239ef2674ee  # v0.29.1
         with:
-          version: v0.29.0
+          version: v0.29.1
           pull-images: 'true'
       - id: awf-retry
         if: steps.awf.outcome == 'failure'
-        uses: github/gh-aw-firewall@b8eaea207ed8c217256096c10485077aad5ff6cc  # v0.29.0
+        uses: github/gh-aw-firewall@0df0f10c2663b0a64d15873a820ab239ef2674ee  # v0.29.1
         with:
-          version: v0.29.0
+          version: v0.29.1
           pull-images: 'true'
       # 读 issue 服务：在运行机上（AWF 容器外）后台运行，令牌只给这一步。agent 运行中想读本仓库哪篇 issue，
       # 就托它当场去 GitHub 读，按打标签那一刻的版本把关、清洗（见 src/repoaegis/issue_service.py）。
